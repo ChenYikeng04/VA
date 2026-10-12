@@ -95,6 +95,20 @@ class DINOv2BackBone(nn.Module):
 
         return xs  # B*views, token, dim
 
+    def get_layerwise_metadata(self):
+        return {
+            "num_layers": getattr(self.body, "n_blocks", len(self.body.blocks)),
+            "feature_dim": self.body.embed_dim,
+            "layer_definition": "transformer_block",
+        }
+
+    def forward_intermediates(self, pixel_values):
+        depth = self.get_layerwise_metadata()["num_layers"]
+        # 使用 DINOv2 原生接口处理 CLS/register 和分块模型；保留归一化 patch tokens。
+        return list(self.body.get_intermediate_layers(
+            pixel_values, n=list(range(depth)), reshape=False, return_class_token=False, norm=True,
+        ))
+
     def prepare_dino_input(self, img_list):
         """
         Preprocess a batch of multi-view PIL image lists into a tensor suitable for DINO.

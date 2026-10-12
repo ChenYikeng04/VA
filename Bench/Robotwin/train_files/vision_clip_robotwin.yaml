@@ -7,7 +7,7 @@ framework:
   name: VisionCLIPGR00T
   # Uses the same encoder factory as VisionGR00T. Replace with any supported
   # VisionGR00T encoder shorthand (for example: dinov2, siglip, internvit).
-  vision_model: levjepa
+  vision_model: dinov2
   # This remains the auxiliary language encoder, independent of vision_model.
   clip_model: openai/clip-vit-base-patch32
   action_model:

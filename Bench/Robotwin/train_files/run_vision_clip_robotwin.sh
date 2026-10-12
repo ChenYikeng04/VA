@@ -23,8 +23,8 @@ fi
 if [[ -n "${trajectory_subset_seed}" ]]; then
   data_override_args+=(--datasets.vla_data.trajectory_subset_seed "${trajectory_subset_seed}")
 fi
-run_id=test_lejepa_robotwin_new
-export CUDA_VISIBLE_DEVICES=4,5,6,7
+run_id=test_dinov2_robotwin_new
+export CUDA_VISIBLE_DEVICES=0,1,2,3
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"
 cp "$0" "${output_dir}/"

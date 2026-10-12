@@ -97,6 +97,23 @@ class HFViTBackbone(nn.Module):
         device = next(self.parameters()).device
         return _hf_prepare(img_list, self.processor, device)
 
+    def get_layerwise_metadata(self):
+        if not self.model.config.model_type.startswith("dinov2"):
+            raise NotImplementedError("HFViTBackbone currently exposes full-depth tokens only for DINOv2.")
+        return {
+            "num_layers": self.model.config.num_hidden_layers,
+            "feature_dim": self.num_channels,
+            "layer_definition": "transformer_block",
+        }
+
+    def forward_intermediates(self, pixel_values: torch.Tensor):
+        self.get_layerwise_metadata()
+        outputs = self.model(pixel_values=pixel_values, output_hidden_states=True, return_dict=True)
+        start = 1 + getattr(self.model.config, "num_register_tokens", 0)
+        # hidden_states[0] 是 embedding；每个 block 输出统一使用 backbone 原有末端 LayerNorm。
+        # 这样最后一层与原 forward 的特征定义一致，同时不新增视觉 projector。
+        return [self.model.layernorm(hidden)[:, start:, :] for hidden in outputs.hidden_states[1:]]
+
 class DINOv3Backbone(nn.Module):
     'DINOv3Backbone implementation.'
     def __init__(self, model_name: str = "facebook/dinov3-vitb16-pretrain-lvd1689m"):
@@ -637,6 +654,29 @@ class VGGTOmegaBackbone(nn.Module):
         flat = [_to_pil(img) for views in img_list for img in views]
         device = next(self.parameters()).device
         return torch.stack([self.transform(img) for img in flat]).to(device)
+
+    def get_layerwise_metadata(self):
+        if self.token_mode != "patch":
+            raise ValueError("VisionPI requires VGGT-Omega patch tokens, not register-token mode.")
+        return {
+            "num_layers": self.aggregator.depth,
+            "feature_dim": self.num_channels,
+            # 一个组合层包含 frame/inter-frame 两个 block，输出拼接后的 2048 维特征。
+            "layer_definition": "frame_inter_frame_pair",
+        }
+
+    def forward_intermediates(self, pixel_values: torch.Tensor):
+        metadata = self.get_layerwise_metadata()
+        original_indices = self.aggregator.cached_layer_indices
+        # 只为本次调用缓存全部层，恢复原配置以保持 GR00T 最终层接口的行为。
+        self.aggregator.cached_layer_indices = set(range(metadata["num_layers"]))
+        try:
+            tokens_list, patch_start_idx = self.aggregator(pixel_values.unsqueeze(1))
+        finally:
+            self.aggregator.cached_layer_indices = original_indices
+        if any(tokens is None for tokens in tokens_list):
+            raise RuntimeError("VGGT-Omega did not cache every requested visual layer.")
+        return [tokens[:, 0, patch_start_idx:, :] for tokens in tokens_list]
 # LeVJEPA (video-pretrained ViT-L/16, image-mode via official 16-frame repeat)
 class LeVJEPABackbone(nn.Module):
     """LeVJEPA VideoMix-Large adapted to the common image-encoder interface.
@@ -723,6 +763,36 @@ class VJEPA2Backbone(nn.Module):
     def prepare_dino_input(self, img_list) -> torch.Tensor:
         device = self._dummy.device
         return _transform_prepare(img_list, self.transform, device)
+
+    def get_layerwise_metadata(self):
+        return {
+            "num_layers": len(self.model.blocks),
+            "feature_dim": self.num_channels,
+            "layer_definition": "transformer_block",
+        }
+
+    def forward_intermediates(self, pixel_values: torch.Tensor):
+        hidden_states = [None] * len(self.model.blocks)
+        handles = []
+
+        def capture(index):
+            def hook(_module, _inputs, output):
+                hidden_states[index] = output[0]
+            return hook
+
+        # 临时收集 block 输出，复用第三方原生前向并保留梯度。
+        try:
+            for index, block in enumerate(self.model.blocks):
+                handles.append(block.register_forward_hook(capture(index)))
+            self.model(pixel_values.unsqueeze(2))
+        finally:
+            for handle in handles:
+                handle.remove()
+
+        if any(hidden is None for hidden in hidden_states):
+            raise RuntimeError("V-JEPA 2.1 did not return every visual block's output.")
+        # 普通 block 没有独立预训练输出 norm，明确共享末端 norm，保持最终层特征兼容。
+        return [self.model.norms_block[-1](hidden) for hidden in hidden_states]
 
 # MCR (Manipulation-Centric Robotic Representation, ICLR 2025)
 

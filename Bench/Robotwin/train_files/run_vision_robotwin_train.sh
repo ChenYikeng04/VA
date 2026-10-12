@@ -12,9 +12,9 @@ fi
 num_trajectories=${1:-${NUM_TRAJECTORIES:-500}}
 trajectory_subset_seed=${TRAJECTORY_SUBSET_SEED:-42}
 run_root_dir=./playground/Checkpoints
-run_id=robotiwn_2
+run_id=test
 
-export CUDA_VISIBLE_DEVICES=4,5,6,7
+export CUDA_VISIBLE_DEVICES=0,1,2,3
 
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"
