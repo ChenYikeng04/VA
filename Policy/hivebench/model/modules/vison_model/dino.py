@@ -102,11 +102,14 @@ class DINOv2BackBone(nn.Module):
             "layer_definition": "transformer_block",
         }
 
+    def get_output_norm(self):
+        return self.body.norm
+
     def forward_intermediates(self, pixel_values):
         depth = self.get_layerwise_metadata()["num_layers"]
-        # 使用 DINOv2 原生接口处理 CLS/register 和分块模型；保留归一化 patch tokens。
+        # 使用原生接口提取完整 block 的原始 patch tokens，归一化交给动作侧。
         return list(self.body.get_intermediate_layers(
-            pixel_values, n=list(range(depth)), reshape=False, return_class_token=False, norm=True,
+            pixel_values, n=list(range(depth)), reshape=False, return_class_token=False, norm=False,
         ))
 
     def prepare_dino_input(self, img_list):

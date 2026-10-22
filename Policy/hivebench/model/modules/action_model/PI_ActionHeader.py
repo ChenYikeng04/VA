@@ -1,5 +1,6 @@
 """VisionPI flow-matching head with layer-aligned visual cross-attention."""
 
+from copy import deepcopy
 from typing import List, Optional
 
 import torch
@@ -13,7 +14,7 @@ from .flow_matching_head.cross_attention_dit import DiT
 
 
 class LayerwiseDiT(DiT):
-    """Cross block 查询同索引条件（视觉或视觉+文本），可选偶数 block 做双向 self-attention。"""
+    """Cross block 查询同索引条件，按 interleave_order 交替执行双向 self-attention。"""
 
     def __init__(self, **kwargs):
         if not isinstance(kwargs.get("num_layers"), int) or kwargs["num_layers"] <= 0:
@@ -39,11 +40,11 @@ class LayerwiseDiT(DiT):
         hidden_states = hidden_states.contiguous()
         all_hidden_states = [hidden_states] if return_all_hidden_states else None
         for index, block in enumerate(self.transformer_blocks):
-            if index % 2 == 1 and self.config.interleave_self_attention:
-                # block 从 1 编号：偶数层对完整 [future; action] 做双向 self-attention，不加 mask。
+            if self._uses_self_attention(index):
+                # 对完整 [future; action] 做双向 self-attention，不加 mask。
                 inputs = (hidden_states, None, None, None, temb)
             else:
-                # 不压缩视觉层索引；交替模式下偶数视觉层不被直接查询。
+                # 不压缩视觉层索引；cross block 查询同索引条件。
                 memory = encoder_hidden_states[index]
                 if (
                     memory.ndim != 3 or memory.shape[0] != hidden_states.shape[0]
@@ -67,7 +68,7 @@ class LayerwiseDiT(DiT):
 
 
 class PIFlowmatchingActionHead(nn.Module):
-    def __init__(self, full_config):
+    def __init__(self, full_config, vision_norm):
         super().__init__()
         config = full_config.framework.action_model
         self.config = config
@@ -79,6 +80,11 @@ class PIFlowmatchingActionHead(nn.Module):
         if diffusion_cfg["num_attention_heads"] * diffusion_cfg["attention_head_dim"] != self.input_embedding_dim:
             raise ValueError("Action embedding width must equal num_attention_heads * attention_head_dim.")
         self.model = LayerwiseDiT(**diffusion_cfg)
+        # 复制而非共享 encoder 的输出 LN，冻结视觉时仍可逐层训练。
+        self.vision_condition_norms = nn.ModuleList([
+            deepcopy(vision_norm).requires_grad_(True)
+            for _ in range(diffusion_cfg["num_layers"])
+        ])
         self.action_dim = config.action_dim
         self.action_horizon = config.future_action_window_size + 1
         if config.get("action_horizon", self.action_horizon) != self.action_horizon:
@@ -135,8 +141,8 @@ class PIFlowmatchingActionHead(nn.Module):
             raise ValueError(
                 f"Expected actions [B, {self.action_horizon}, {self.action_dim}], got {tuple(actions.shape)}."
             )
-        # 编码输入匹配权重类型；velocity loss 始终以 FP32 计算。
-        actions = actions.to(dtype=self.action_encoder.layer1.weight.dtype)
+        # 参数可由 DeepSpeed 以 BF16 保存，flow 数据路径仍保持 FP32。
+        actions = actions.float()
         noise = torch.randn_like(actions)
         time = self.sample_time(actions.shape[0], actions.device, actions.dtype)
         noisy_actions = (1 - time[:, None, None]) * noise + time[:, None, None] * actions
@@ -151,7 +157,7 @@ class PIFlowmatchingActionHead(nn.Module):
         reference = vision_features[0]
         actions = torch.randn(
             reference.shape[0], self.action_horizon, self.action_dim,
-            device=reference.device, dtype=self.action_encoder.layer1.weight.dtype,
+            device=reference.device, dtype=torch.float32,
         )
         dt = 1.0 / self.num_inference_timesteps
         # 所有 Euler 步复用同一次图像编码得到的完整层特征。
@@ -162,5 +168,5 @@ class PIFlowmatchingActionHead(nn.Module):
         return actions
 
 
-def get_action_model(config):
-    return PIFlowmatchingActionHead(full_config=config)
+def get_action_model(config, vision_norm):
+    return PIFlowmatchingActionHead(full_config=config, vision_norm=vision_norm)

@@ -212,9 +212,12 @@ class DiT(ModelMixin, ConfigMixin):
         positional_embeddings: Optional[str] = "sinusoidal",
         interleave_self_attention=False,
         cross_attention_dim: Optional[int] = None,
+        interleave_order: str = "cross_self",
         **kwargs
     ):
         super().__init__()
+        if interleave_order not in ("cross_self", "self_cross"):
+            raise ValueError("interleave_order must be 'cross_self' or 'self_cross'.")
         self.attention_head_dim = attention_head_dim
         self.inner_dim = self.config.num_attention_heads * self.config.attention_head_dim
         self.gradient_checkpointing = False
@@ -229,7 +232,7 @@ class DiT(ModelMixin, ConfigMixin):
         all_blocks = []
         for idx in range(self.config.num_layers):
 
-            use_self_attn = idx % 2 == 1 and interleave_self_attention
+            use_self_attn = self._uses_self_attention(idx)
             curr_cross_attention_dim = cross_attention_dim if not use_self_attn else None
 
             all_blocks += [
@@ -261,6 +264,12 @@ class DiT(ModelMixin, ConfigMixin):
             sum(p.numel() for p in self.parameters() if p.requires_grad),
         )
 
+    def _uses_self_attention(self, index: int) -> bool:
+        if not self.config.interleave_self_attention:
+            return False
+        self_parity = 0 if self.config.interleave_order == "self_cross" else 1
+        return index % 2 == self_parity
+
     def forward(
         self,
         hidden_states: torch.Tensor,  # Shape: (B, T, D)
@@ -280,7 +289,7 @@ class DiT(ModelMixin, ConfigMixin):
 
         # Process through transformer blocks
         for idx, block in enumerate(self.transformer_blocks):
-            if idx % 2 == 1 and self.config.interleave_self_attention:
+            if self._uses_self_attention(idx):
                 hidden_states = block(
                     hidden_states,
                     attention_mask=None,

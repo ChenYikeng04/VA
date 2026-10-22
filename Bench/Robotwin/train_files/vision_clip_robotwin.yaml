@@ -33,7 +33,7 @@ framework:
       final_dropout: true
       interleave_self_attention: true
       norm_type: ada_norm
-      num_layers: 16
+      num_layers: 12 # initial：16
       positional_embeddings: null
 datasets:
   vla_data:

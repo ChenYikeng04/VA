@@ -10,7 +10,7 @@ if [[ -n "${VISION_MODEL}" ]]; then
   vision_model_args+=(--framework.vision_model "${VISION_MODEL}")
 fi
 config_yaml=./Bench/Robotwin/train_files/vision_clip_robotwin.yaml
-run_root_dir=./playground/Checkpoints
+run_root_dir=./playground/Checkpoints/CLIPGR00T/RoboTwin
 # With no override, YAML remains the source of truth (500 trajectories by default).
 num_trajectories=${1:-${NUM_TRAJECTORIES:-}}
 trajectory_subset_seed=${TRAJECTORY_SUBSET_SEED:-}
@@ -23,7 +23,7 @@ fi
 if [[ -n "${trajectory_subset_seed}" ]]; then
   data_override_args+=(--datasets.vla_data.trajectory_subset_seed "${trajectory_subset_seed}")
 fi
-run_id=test_dinov2_robotwin_new
+run_id=dinov2_gr00t_layer12
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"

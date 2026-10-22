@@ -6,7 +6,7 @@ vision_model=dinov2
 run_root_dir=./playground/Checkpoints/CLIP_PI/RoboTwin
 freeze_module_list="text_encoder,vision_encoder"
 
-interleave_self_attention=false
+interleave_self_attention=true
 interleave_self_attention="${interleave_self_attention,,}"
 case "${interleave_self_attention}" in
   false) attention_mode=cross ;;
@@ -16,8 +16,8 @@ case "${interleave_self_attention}" in
     exit 1
     ;;
 esac
-# 框架、encoder 和 attention 模式分别标识，避免不同实验的 checkpoint 混写。
-run_id="${vision_model//\//_}_${attention_mode}"
+
+run_id="${vision_model//\//_}_${attention_mode}_cross2self_linear_per_block"
 
 data_override_args=()
 num_trajectories="${1:-${NUM_TRAJECTORIES:-}}"

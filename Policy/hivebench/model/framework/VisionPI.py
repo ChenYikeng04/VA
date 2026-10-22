@@ -19,10 +19,12 @@ class VisionPI(baseframework):
         self.config = config
         self.vision_model_name = config.framework.get("vision_model", "dinov2_base")
         self.vision_encoder = _build_vision_encoder(self.vision_model_name)
-        if not all(hasattr(self.vision_encoder, name) for name in ("get_layerwise_metadata", "forward_intermediates")):
+        if not all(hasattr(self.vision_encoder, name) for name in (
+            "get_layerwise_metadata", "forward_intermediates", "get_output_norm",
+        )):
             raise NotImplementedError(
-                f"{self.vision_model_name} must implement get_layerwise_metadata() "
-                "and forward_intermediates() for VisionPI."
+                f"{self.vision_model_name} must implement get_layerwise_metadata(), "
+                "forward_intermediates() and get_output_norm() for VisionPI."
             )
         metadata = self.vision_encoder.get_layerwise_metadata()
         self.vision_depth = int(metadata["num_layers"])
@@ -46,7 +48,7 @@ class VisionPI(baseframework):
         config.framework.vision_depth = self.vision_depth
         config.framework.vision_dim = self.vision_dim
         config.framework.vision_layer_definition = metadata["layer_definition"]
-        self.action_model = get_action_model(config)
+        self.action_model = get_action_model(config, self.vision_encoder.get_output_norm())
         self.future_action_window_size = action_config.future_action_window_size
         self.repeated_diffusion_steps = int(action_config.get("repeated_diffusion_steps", 4))
         if self.repeated_diffusion_steps <= 0:
@@ -61,7 +63,6 @@ class VisionPI(baseframework):
             elif backbone is not None and hasattr(backbone, "use_activation_checkpointing"):
                 backbone.use_activation_checkpointing = True
             # VGGT-Ω 当前原生 aggregator 未实现 checkpoint 开关；动作专家的开关仍生效。
-        self.mixed_precision = bool(config.trainer.get("enable_mixed_precision_training", True))
         print(
             f"[VisionPI] encoder={self.vision_model_name}, "
             f"aligned_depth={self.vision_depth}, vision_dim={self.vision_dim}, "
@@ -75,11 +76,11 @@ class VisionPI(baseframework):
             self.vision_encoder.eval()
         return self
 
-    def _autocast(self):
+    def _action_autocast(self):
         device = next(self.action_model.parameters()).device
+        # 与 CLIPGR00T 一致：覆盖训练器外层 BF16，动作分支使用 FP32。
         return torch.autocast(
-            device_type=device.type, dtype=torch.bfloat16,
-            enabled=device.type == "cuda" and self.mixed_precision,
+            device_type=device.type, dtype=torch.float32, enabled=device.type == "cuda",
         )
 
     def _encode_images(self, batch_images: List[List]) -> List[torch.Tensor]:
@@ -110,8 +111,12 @@ class VisionPI(baseframework):
             ):
                 raise ValueError(f"Visual layer {index} has incompatible shape {tuple(feature.shape)}.")
             shape = feature.shape
-        # 相机只沿 token 维拼接，各层保持与原 backbone 相同的特征宽度。
-        return [feature.reshape(batch_size, views * feature.shape[1], self.vision_dim) for feature in features]
+        # 独立 LN 必须位于 encoder 的 no_grad 作用域外；相机只沿 token 维拼接。
+        with self._action_autocast():
+            return [
+                norm(feature.float()).reshape(batch_size, views * feature.shape[1], self.vision_dim)
+                for norm, feature in zip(self.action_model.vision_condition_norms, features)
+            ]
 
     def _build_condition(self, examples: List[dict]):
         # 多任务子类可追加文本条件；纯视觉路径不使用条件 mask。
@@ -122,9 +127,12 @@ class VisionPI(baseframework):
             raise ValueError("VisionPI requires nonempty examples.")
         if any("state" in example for example in examples):
             raise ValueError("PI policies do not support state; remove state from examples.")
-        with self._autocast():
-            features, encoder_attention_mask = self._build_condition(examples)
-            actions = torch.as_tensor(np.asarray([example["action"] for example in examples]), device=features[0].device)
+        features, encoder_attention_mask = self._build_condition(examples)
+        with self._action_autocast():
+            actions = torch.as_tensor(
+                np.asarray([example["action"] for example in examples]),
+                device=features[0].device, dtype=torch.float32,
+            )
             horizon = self.future_action_window_size + 1
             if actions.ndim != 3 or actions.shape[1] < horizon:
                 raise ValueError(f"Training samples must contain at least {horizon} action steps.")
@@ -143,7 +151,7 @@ class VisionPI(baseframework):
             raise ValueError("VisionPI requires nonempty examples.")
         if any("state" in example for example in examples):
             raise ValueError("PI policies do not support state; remove state from examples.")
-        with self._autocast():
-            features, encoder_attention_mask = self._build_condition(examples)
+        features, encoder_attention_mask = self._build_condition(examples)
+        with self._action_autocast():
             actions = self.action_model.predict_action(features, encoder_attention_mask=encoder_attention_mask)
         return {"normalized_actions": actions.detach().cpu().float().numpy()}

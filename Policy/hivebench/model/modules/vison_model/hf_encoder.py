@@ -106,13 +106,15 @@ class HFViTBackbone(nn.Module):
             "layer_definition": "transformer_block",
         }
 
+    def get_output_norm(self):
+        return self.model.layernorm
+
     def forward_intermediates(self, pixel_values: torch.Tensor):
         self.get_layerwise_metadata()
         outputs = self.model(pixel_values=pixel_values, output_hidden_states=True, return_dict=True)
         start = 1 + getattr(self.model.config, "num_register_tokens", 0)
-        # hidden_states[0] 是 embedding；每个 block 输出统一使用 backbone 原有末端 LayerNorm。
-        # 这样最后一层与原 forward 的特征定义一致，同时不新增视觉 projector。
-        return [self.model.layernorm(hidden)[:, start:, :] for hidden in outputs.hidden_states[1:]]
+        # 排除 embedding/CLS/register；完整 block 输出由动作侧的独立 LN 归一化。
+        return [hidden[:, start:, :] for hidden in outputs.hidden_states[1:]]
 
 class DINOv3Backbone(nn.Module):
     'DINOv3Backbone implementation.'
@@ -665,6 +667,10 @@ class VGGTOmegaBackbone(nn.Module):
             "layer_definition": "frame_inter_frame_pair",
         }
 
+    def get_output_norm(self):
+        # 拼接后的 2048 维表征没有对应的预训练输出 LN。
+        return nn.LayerNorm(self.num_channels)
+
     def forward_intermediates(self, pixel_values: torch.Tensor):
         metadata = self.get_layerwise_metadata()
         original_indices = self.aggregator.cached_layer_indices
@@ -771,6 +777,9 @@ class VJEPA2Backbone(nn.Module):
             "layer_definition": "transformer_block",
         }
 
+    def get_output_norm(self):
+        return self.model.norms_block[-1]
+
     def forward_intermediates(self, pixel_values: torch.Tensor):
         hidden_states = [None] * len(self.model.blocks)
         handles = []
@@ -791,8 +800,7 @@ class VJEPA2Backbone(nn.Module):
 
         if any(hidden is None for hidden in hidden_states):
             raise RuntimeError("V-JEPA 2.1 did not return every visual block's output.")
-        # 普通 block 没有独立预训练输出 norm，明确共享末端 norm，保持最终层特征兼容。
-        return [self.model.norms_block[-1](hidden) for hidden in hidden_states]
+        return hidden_states
 
 # MCR (Manipulation-Centric Robotic Representation, ICLR 2025)
 

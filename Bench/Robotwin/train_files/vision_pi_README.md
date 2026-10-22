@@ -31,15 +31,22 @@ INTERLEAVE_SELF_ATTENTION=true bash Bench/Robotwin/train_files/run_vision_pi_rob
   `[future; action]` 序列做双向 self-attention，不加 causal mask 或其他 attention mask。
   总深度不变，偶数视觉层不被直接查询，不将前半部分视觉层重新编号或把专家扩为双倍深度。
 - DiT-B 内部宽度为 768，视觉条件保留原生维度，由各层 K/V 投影完成维度对齐。
-- DINOv2 使用全部 Transformer block 输出，排除 embedding/CLS，并使用原末端 LayerNorm。
-- V-JEPA 2.1 使用全部 block 输出，共享 `norms_block[-1]` 作为输出归一化；不把四阶段输出重复为全深度。
+- DINOv2 使用全部 Transformer block 的原始输出，排除 embedding/CLS/register。
+- V-JEPA 2.1 使用全部 block 的原始输出，不把四阶段输出重复为全深度。
 - VGGT-Ω 的一个视觉层定义为 frame/inter-frame 组合层，当前为 24 层、2048 维。
   每个相机独立编码；PI 调用临时缓存全部层，结束后恢复原缓存设置。
+- 每层视觉条件通过动作头内独立、可训练的 `vision_condition_norms`；DINOv2 和 V-JEPA
+  从预训练末端 LN 复制参数及 eps，VGGT-Ω 使用标准初始化的 2048 维 LN。
+  新 LN 在 encoder 的 no_grad 作用域外执行，使用现有 action_model 学习率；交替模式只监督被查询层。
 - 不使用文本或 state query。全 cross 模式中 future 与 action tokens 不交换信息，future embeddings
   不获得有效的动作监督梯度；交替模式通过 self-attention 使两部分产生交互。
 - 先解码完整序列，再截取最后 16 个 action tokens 计算 loss 或更新 Euler 动作。
   每个 Euler 步重新使用可学习的初始 future embeddings，不跨步保存其 hidden states。
 - 保留 HIVE 的 DiT 输出时间调制、flow-matching velocity loss 和 Euler 推理。
+
+视觉/文本编码沿用训练器外层混合精度；视觉条件 LN 和动作头仿照 CLIPGR00T 使用 FP32 autocast。
+动作标签、噪声、连续时间、flow 插值/target 和 Euler 动作状态均保持 FP32，
+不随 DeepSpeed 的参数存储 dtype 降为 BF16。训练和推理共用该路径，不增加精度或归一化开关。
 
 配置默认输出 16×14 action chunk；修改 horizon 时必须同步调整数据采样窗口。
 不同 encoder 深度会带来不同的动作专家参数量，实验对比应同时报告深度和参数量。
@@ -50,14 +57,16 @@ YAML 默认 `enable_gradient_checkpointing=false`，保留原有 checkpoint 分�
 
 ## 扩展接口
 
-视觉 wrapper 实现 `get_layerwise_metadata()` 和 `forward_intermediates(pixel_values)` 即可接入。
-完整层输出按浅到深排列，每层为 `[B*views, patches, feature_dim]`，原 `forward()` 仍返回最终层。
+视觉 wrapper 实现 `get_layerwise_metadata()`、`forward_intermediates(pixel_values)` 和 `get_output_norm()` 即可接入。
+完整层的原始输出按浅到深排列，每层为 `[B*views, patches, feature_dim]`；
+`get_output_norm()` 提供用于复制初始化的 LN 模板，原 `forward()` 仍返回原生最终层特征。
 metadata 至少包含 `num_layers`、`feature_dim`、`layer_definition`。
 首版支持 DINOv2（HF 与现有 Torch Hub wrapper）、V-JEPA 2.1 Base/Large/Giant 和 VGGT-Ω patch 模式。
 
 训练器和部署接口保持原格式：`forward` 返回 `action_loss`，`predict_action` 返回 `normalized_actions`。
 新 checkpoint 通过已有 `baseframework.from_pretrained()` 加载；旧 GR00T 权重不能直接作为完整 PI 权重严格加载。
 新增 future embeddings 后，旧的无 future tokens 的 PI checkpoint 也不能直接严格加载。
+新增独立视觉 LN 后，原先共享冻结末端 LN 的 PI checkpoint 缺少这些参数，不能直接严格加载新结构。
 两种 attention 模式分别保存配置与权重；视觉宽度与动作宽度不同时，切换模式会改变部分 K/V 权重尺寸，
 即使尺寸相同，attention 语义也不同，不默认支持跨模式续训。
 
