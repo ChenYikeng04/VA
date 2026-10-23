@@ -17,7 +17,7 @@ case "${interleave_self_attention}" in
     ;;
 esac
 
-run_id="${vision_model//\//_}_${attention_mode}_cross2self_linear_per_block"
+run_id="${vision_model//\//_}_${attention_mode}_self2cross_linear_per_block"
 
 data_override_args=()
 num_trajectories="${1:-${NUM_TRAJECTORIES:-}}"

@@ -1,0 +1,187 @@
+"""GR00T flow matching with shared core blocks and Final + Mean supervision."""
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+from torch.distributions import Beta
+from torch.utils.checkpoint import checkpoint
+
+from .GR00T_ActionHeader import ActionEncoder, DiTConfig, MLP
+from .flow_matching_head.cross_attention_dit import DiT
+
+
+class HeadGatedAttnProcessor(nn.Module):
+    """Head-wise gates before concatenation, for HIVE's sequence attention."""
+
+    def __init__(self, dim, heads):
+        super().__init__()
+        self.gate = nn.Linear(dim, heads)
+        nn.init.zeros_(self.gate.bias)
+
+    def forward(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None):
+        batch, length, _ = hidden_states.shape
+        memory = hidden_states if encoder_hidden_states is None else encoder_hidden_states
+        if attention_mask is not None:
+            attention_mask = attn.prepare_attention_mask(attention_mask, memory.shape[1], batch)
+            attention_mask = attention_mask.view(batch, attn.heads, -1, attention_mask.shape[-1])
+
+        query, key, value = attn.to_q(hidden_states), attn.to_k(memory), attn.to_v(memory)
+        head_dim = query.shape[-1] // attn.heads
+        query, key, value = (
+            tensor.view(batch, -1, attn.heads, head_dim).transpose(1, 2)
+            for tensor in (query, key, value)
+        )
+        output = F.scaled_dot_product_attention(query, key, value, attn_mask=attention_mask)
+        gates = self.gate(hidden_states).sigmoid().transpose(1, 2).unsqueeze(-1)
+        output = (output * gates).transpose(1, 2).reshape(batch, length, -1).to(query.dtype)
+        return attn.to_out[1](attn.to_out[0](output))
+
+
+class LoopedDiT(DiT):
+    def __init__(self, loop_split, num_loops=4, attention_modulation="gated", **kwargs):
+        super().__init__(**kwargs)
+        if len(loop_split) != 3 or any(not isinstance(n, int) or n <= 0 for n in loop_split):
+            raise ValueError("loop_split must contain three positive block counts.")
+        if sum(loop_split) != len(self.transformer_blocks):
+            raise ValueError("loop_split must sum to diffusion_model_cfg.num_layers.")
+        if self.config.interleave_self_attention and any(n % 2 for n in loop_split):
+            raise ValueError("Interleaved stages must contain complete cross/self pairs.")
+        if not isinstance(num_loops, int) or num_loops < 1:
+            raise ValueError("num_loops must be a positive integer.")
+        if attention_modulation not in ("gated", "none"):
+            raise ValueError("attention_modulation must be 'gated' or 'none'.")
+        self.pre, self.core, self.post = loop_split
+        self.num_loops = num_loops
+        if attention_modulation == "gated":
+            for block in self.transformer_blocks[self.pre:self.pre + self.core]:
+                block.attn1.set_processor(HeadGatedAttnProcessor(self.inner_dim, self.config.num_attention_heads))
+
+    def _run_blocks(self, hidden, start, stop, condition, temb, mask):
+        for index in range(start, stop):
+            is_self = self._uses_self_attention(index)
+            inputs = (hidden, None, None if is_self else condition, None if is_self else mask, temb)
+            block = self.transformer_blocks[index]
+            if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
+                hidden = checkpoint(block, *inputs, use_reentrant=False)
+            else:
+                hidden = block(*inputs)
+        return hidden
+
+    def _decode(self, hidden, condition, temb, mask):
+        hidden = self._run_blocks(
+            hidden, self.pre + self.core, len(self.transformer_blocks), condition, temb, mask,
+        )
+        shift, scale = self.proj_out_1(F.silu(temb)).chunk(2, dim=1)
+        hidden = self.norm_out(hidden) * (1 + scale[:, None]) + shift[:, None]
+        return self.proj_out_2(hidden)
+
+    def forward(
+        self, hidden_states, encoder_hidden_states, timestep,
+        encoder_attention_mask=None, return_exits=False, num_loops=None,
+    ):
+        loops = self.num_loops if num_loops is None else num_loops
+        if not isinstance(loops, int) or loops < 1:
+            raise ValueError("num_loops must be a positive integer.")
+        temb = self.timestep_encoder(timestep)
+        condition = encoder_hidden_states.contiguous()
+        hidden = self._run_blocks(
+            hidden_states.contiguous(), 0, self.pre, condition, temb, encoder_attention_mask,
+        )
+        predictions = []
+        for index in range(loops):
+            hidden = self._run_blocks(
+                hidden, self.pre, self.pre + self.core, condition, temb, encoder_attention_mask,
+            )
+            if return_exits or index == loops - 1:
+                predictions.append(self._decode(hidden, condition, temb, encoder_attention_mask))
+        return predictions if return_exits else predictions[-1]
+
+
+class LoopedFlowmatchingActionHead(nn.Module):
+    def __init__(self, full_config):
+        super().__init__()
+        config = full_config.framework.action_model
+        self.config = config
+        diffusion_cfg = {**DiTConfig[config.action_model_type], **config.diffusion_model_cfg}
+        width = diffusion_cfg["input_embedding_dim"]
+        self.model = LoopedDiT(
+            loop_split=tuple(config.loop_split), num_loops=config.num_loops,
+            attention_modulation=config.attention_modulation, **diffusion_cfg,
+        )
+        self.model.gradient_checkpointing = bool(full_config.trainer.get("enable_gradient_checkpointing", False))
+        self.deep_supervision = bool(config.deep_supervision)
+        self.action_dim = config.action_dim
+        self.action_horizon = config.future_action_window_size + 1
+        self.num_inference_timesteps = config.num_inference_timesteps
+        if config.action_horizon != self.action_horizon:
+            raise ValueError("action_horizon must equal future_action_window_size + 1.")
+        if min(self.action_dim, self.action_horizon, self.num_inference_timesteps) <= 0:
+            raise ValueError("Action dimensions and inference steps must be positive.")
+        self.state_encoder = MLP(config.state_dim, config.hidden_size, width) if config.state_dim else None
+        self.action_encoder = ActionEncoder(config.action_dim, width)
+        self.action_decoder = MLP(self.model.config.output_dim, config.hidden_size, config.action_dim)
+        self.future_tokens = nn.Embedding(config.num_target_vision_tokens, width)
+        nn.init.normal_(self.future_tokens.weight, std=0.02)
+        if config.add_pos_embed:
+            if config.max_seq_len < self.action_horizon:
+                raise ValueError("max_seq_len must cover the action horizon.")
+            self.position_embedding = nn.Embedding(config.max_seq_len, width)
+            nn.init.normal_(self.position_embedding.weight, std=0.02)
+        self.beta_dist = Beta(config.noise_beta_alpha, config.noise_beta_beta)
+        self.num_timestep_buckets = config.num_timestep_buckets
+
+    def sample_time(self, batch_size, device, dtype):
+        sample = self.beta_dist.sample([batch_size]).to(device=device, dtype=dtype).clamp(max=self.config.noise_s)
+        return (self.config.noise_s - sample) / self.config.noise_s
+
+    def _predict_velocity(
+        self, condition, actions, timesteps, state_features, mask=None, return_exits=False, num_loops=None,
+    ):
+        features = self.action_encoder(actions, timesteps)
+        if self.config.add_pos_embed:
+            positions = torch.arange(actions.shape[1], device=actions.device)
+            features = features + self.position_embedding(positions)[None]
+        future = self.future_tokens.weight[None].expand(actions.shape[0], -1, -1)
+        tokens = [future, features] if state_features is None else [state_features, future, features]
+        outputs = self.model(
+            torch.cat(tokens, dim=1), condition, timesteps,
+            encoder_attention_mask=mask, return_exits=return_exits, num_loops=num_loops,
+        )
+        if return_exits:
+            return [self.action_decoder(output)[:, -actions.shape[1]:] for output in outputs]
+        return self.action_decoder(outputs)[:, -actions.shape[1]:]
+
+    def forward(self, vl_embs, actions, state=None, encoder_attention_mask=None):
+        if actions.ndim != 3 or actions.shape[1:] != (self.action_horizon, self.action_dim):
+            raise ValueError(f"Expected actions [B, {self.action_horizon}, {self.action_dim}].")
+        noise = torch.randn_like(actions)
+        time = self.sample_time(actions.shape[0], actions.device, actions.dtype)[:, None, None]
+        noisy_actions = (1 - time) * noise + time * actions
+        velocity = actions - noise
+        timesteps = (time[:, 0, 0] * self.num_timestep_buckets).long()
+        state_features = self.state_encoder(state) if state is not None else None
+        predictions = self._predict_velocity(
+            vl_embs, noisy_actions, timesteps, state_features, encoder_attention_mask,
+            return_exits=self.deep_supervision,
+        )
+        if not self.deep_supervision:
+            predictions = [predictions]
+        losses = [((pred - velocity) ** 2).mean() for pred in predictions]
+        return losses[-1] + torch.stack(losses[:-1]).mean() if len(losses) > 1 else losses[0]
+
+    @torch.no_grad()
+    def predict_action(self, vl_embs, state=None, encoder_attention_mask=None, num_loops=None):
+        actions = torch.randn(
+            vl_embs.shape[0], self.action_horizon, self.action_dim,
+            device=vl_embs.device, dtype=vl_embs.dtype,
+        )
+        state_features = self.state_encoder(state) if state is not None else None
+        dt = 1.0 / self.num_inference_timesteps
+        for step in range(self.num_inference_timesteps):
+            timestep = int(step / self.num_inference_timesteps * self.num_timestep_buckets)
+            timesteps = torch.full((actions.shape[0],), timestep, device=actions.device, dtype=torch.long)
+            velocity = self._predict_velocity(
+                vl_embs, actions, timesteps, state_features, encoder_attention_mask, num_loops=num_loops,
+            )
+            actions = actions + dt * velocity
+        return actions

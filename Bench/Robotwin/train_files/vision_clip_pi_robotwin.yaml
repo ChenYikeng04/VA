@@ -28,7 +28,7 @@ framework:
       cross_attention_dim: null      # 文本投影到视觉宽度，各层条件为 [visual; text]。
       num_layers: null               # 动作专家总深度对齐视觉 encoder。
       interleave_self_attention: true
-      interleave_order: cross_self
+      interleave_order: self_cross
       dropout: 0.2
       final_dropout: true
       norm_type: ada_norm
