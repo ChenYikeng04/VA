@@ -10,15 +10,28 @@ from .GR00T_ActionHeader import ActionEncoder, DiTConfig, MLP
 from .flow_matching_head.cross_attention_dit import DiT
 
 
-class HeadGatedAttnProcessor(nn.Module):
-    """Head-wise gates before concatenation, for HIVE's sequence attention."""
+def _exclusive_self_attention(output, value):
+    value_hat = F.normalize(value.float(), dim=-1)
+    output_fp32 = output.float()
+    projection = (output_fp32 * value_hat).sum(dim=-1, keepdim=True)
+    return (output_fp32 - projection * value_hat).to(output.dtype)
 
-    def __init__(self, dim, heads):
+
+class ModulatedAttnProcessor(nn.Module):
+    """Head-wise gate or XSA, applied before concatenation and output projection."""
+
+    def __init__(self, dim, heads, mode):
         super().__init__()
-        self.gate = nn.Linear(dim, heads)
-        nn.init.zeros_(self.gate.bias)
+        if mode not in ("gated", "xsa"):
+            raise ValueError("Processor mode must be 'gated' or 'xsa'.")
+        self.mode = mode
+        if mode == "gated":
+            self.gate = nn.Linear(dim, heads)
+            nn.init.zeros_(self.gate.bias)
 
     def forward(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None):
+        if self.mode == "xsa" and encoder_hidden_states is not None:
+            raise ValueError("XSA requires self-attention, not cross-attention.")
         batch, length, _ = hidden_states.shape
         memory = hidden_states if encoder_hidden_states is None else encoder_hidden_states
         if attention_mask is not None:
@@ -32,8 +45,12 @@ class HeadGatedAttnProcessor(nn.Module):
             for tensor in (query, key, value)
         )
         output = F.scaled_dot_product_attention(query, key, value, attn_mask=attention_mask)
-        gates = self.gate(hidden_states).sigmoid().transpose(1, 2).unsqueeze(-1)
-        output = (output * gates).transpose(1, 2).reshape(batch, length, -1).to(query.dtype)
+        if self.mode == "gated":
+            gates = self.gate(hidden_states).sigmoid().transpose(1, 2).unsqueeze(-1)
+            output = output * gates
+        else:
+            output = _exclusive_self_attention(output, value)
+        output = output.transpose(1, 2).reshape(batch, length, -1).to(query.dtype)
         return attn.to_out[1](attn.to_out[0](output))
 
 
@@ -48,13 +65,26 @@ class LoopedDiT(DiT):
             raise ValueError("Interleaved stages must contain complete cross/self pairs.")
         if not isinstance(num_loops, int) or num_loops < 1:
             raise ValueError("num_loops must be a positive integer.")
-        if attention_modulation not in ("gated", "none"):
-            raise ValueError("attention_modulation must be 'gated' or 'none'.")
+        modes = {
+            "gated": ("gated", "gated"),
+            "xsa_self_gated_cross": ("xsa", "gated"),
+            "xsa_self": ("xsa", None),
+            "none": (None, None),
+        }
+        if attention_modulation not in modes:
+            raise ValueError(f"attention_modulation must be one of {tuple(modes)}.")
         self.pre, self.core, self.post = loop_split
         self.num_loops = num_loops
-        if attention_modulation == "gated":
-            for block in self.transformer_blocks[self.pre:self.pre + self.core]:
-                block.attn1.set_processor(HeadGatedAttnProcessor(self.inner_dim, self.config.num_attention_heads))
+        self_mode, cross_mode = modes[attention_modulation]
+        core_indices = range(self.pre, self.pre + self.core)
+        if self_mode == "xsa" and not any(self._uses_self_attention(i) for i in core_indices):
+            raise ValueError("XSA mode requires a self-attention block in the core.")
+        for index in core_indices:
+            mode = self_mode if self._uses_self_attention(index) else cross_mode
+            if mode is not None:
+                self.transformer_blocks[index].attn1.set_processor(
+                    ModulatedAttnProcessor(self.inner_dim, self.config.num_attention_heads, mode)
+                )
 
     def _run_blocks(self, hidden, start, stop, condition, temb, mask):
         for index in range(start, stop):

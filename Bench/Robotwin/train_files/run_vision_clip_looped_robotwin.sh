@@ -10,6 +10,14 @@ if [[ -n "${VISION_MODEL}" ]]; then
   vision_model_args+=(--framework.vision_model "${VISION_MODEL}")
 fi
 config_yaml=./Bench/Robotwin/train_files/vision_clip_looped_robotwin.yaml
+# attention_modulation=$(python -c \
+#   'import sys; from omegaconf import OmegaConf; print(OmegaConf.load(sys.argv[1]).framework.action_model.attention_modulation)' \
+#   "${config_yaml}") || exit 1
+# case "${attention_modulation}" in
+#   gated|xsa_self_gated_cross|xsa_self|none) ;;
+#   *) echo "Unsupported attention_modulation: ${attention_modulation}" >&2; exit 1 ;;
+# esac
+attention_modulation=xsa_self_gated_cross
 run_root_dir=./playground/Checkpoints/CLIPLoopedGR00T/RoboTwin
 # With no override, YAML remains the source of truth (500 trajectories by default).
 num_trajectories=${1:-${NUM_TRAJECTORIES:-}}
@@ -21,7 +29,7 @@ fi
 if [[ -n "${trajectory_subset_seed}" ]]; then
   data_override_args+=(--datasets.vla_data.trajectory_subset_seed "${trajectory_subset_seed}")
 fi
-run_id=dinov2_looped_gr00t_layer16
+run_id="dinov2_looped_gr00t_layer16_${attention_modulation}"
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"
@@ -34,6 +42,7 @@ accelerate launch \
   --config_yaml "${config_yaml}" \
   --framework.name "${Framework_name}" \
   --framework.action_model.action_model_type "${DIT_TYPE}" \
+  --framework.action_model.attention_modulation "${attention_modulation}" \
   "${vision_model_args[@]}" \
   "${data_override_args[@]}" \
   --trainer.freeze_modules "${freeze_module_list}" \
