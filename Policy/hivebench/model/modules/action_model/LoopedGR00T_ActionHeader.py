@@ -8,6 +8,7 @@ from torch.utils.checkpoint import checkpoint
 
 from .GR00T_ActionHeader import ActionEncoder, DiTConfig, MLP
 from .flow_matching_head.cross_attention_dit import DiT
+from .loopcd_guidance import compute_adaptive_strength, resolve_loopcd_options
 
 
 def _exclusive_self_attention(output, value):
@@ -126,6 +127,27 @@ class LoopedDiT(DiT):
                 predictions.append(self._decode(hidden, condition, temb, encoder_attention_mask))
         return predictions if return_exits else predictions[-1]
 
+    def collect_loop_states(
+        self, hidden_states, encoder_hidden_states, timestep, reference_loop,
+        encoder_attention_mask=None, num_loops=None,
+    ):
+        """Collect complete core exits without running post or changing the recurrence."""
+        loops = self.num_loops if num_loops is None else num_loops
+        if not 1 <= reference_loop < loops:
+            raise ValueError("Expected 1 <= reference_loop < num_loops.")
+        temb = self.timestep_encoder(timestep)
+        condition = encoder_hidden_states.contiguous()
+        hidden = self._run_blocks(
+            hidden_states.contiguous(), 0, self.pre, condition, temb, encoder_attention_mask,
+        )
+        for index in range(loops):
+            hidden = self._run_blocks(
+                hidden, self.pre, self.pre + self.core, condition, temb, encoder_attention_mask,
+            )
+            if index + 1 == reference_loop:
+                reference = hidden.clone()
+        return hidden, reference, temb
+
 
 class LoopedFlowmatchingActionHead(nn.Module):
     def __init__(self, full_config):
@@ -199,8 +221,56 @@ class LoopedFlowmatchingActionHead(nn.Module):
         losses = [((pred - velocity) ** 2).mean() for pred in predictions]
         return losses[-1] + torch.stack(losses[:-1]).mean() if len(losses) > 1 else losses[0]
 
+    def _predict_velocity_loopcd(self, condition, actions, timesteps, state_features, mask, num_loops, options):
+        features = self.action_encoder(actions, timesteps)
+        if self.config.add_pos_embed:
+            positions = torch.arange(actions.shape[1], device=actions.device)
+            features = features + self.position_embedding(positions)[None]
+        future = self.future_tokens.weight[None].expand(actions.shape[0], -1, -1)
+        tokens = [future, features] if state_features is None else [state_features, future, features]
+        condition = condition.contiguous()
+        final, reference, temb = self.model.collect_loop_states(
+            torch.cat(tokens, dim=1), condition, timesteps, options["loopcd_reference_loop"], mask, num_loops,
+        )
+
+        def decode(hidden):
+            return self.action_decoder(self.model._decode(hidden, condition, temb, mask))[:, -actions.shape[1]:]
+
+        strength = options["loopcd_strength"]
+        hidden_mode = options["loopcd_mode"] == "hidden"
+        if hidden_mode and options["loopcd_strength_type"] == "fixed":
+            return decode(final + strength * (final - reference))
+        v_final, v_reference = decode(final), decode(reference)
+        if options["loopcd_strength_type"] == "adaptive":
+            strength = compute_adaptive_strength(
+                v_final, v_reference, options["loopcd_strength_max"], options["loopcd_adaptive_scale"],
+            ).to(final.dtype if hidden_mode else v_final.dtype)
+        if hidden_mode:
+            return decode(final + strength * (final - reference))
+        return v_final + strength * (v_final - v_reference)
+
+    def _predict_action_loopcd(self, vl_embs, state, mask, num_loops, options):
+        actions = torch.randn(
+            vl_embs.shape[0], self.action_horizon, self.action_dim,
+            device=vl_embs.device, dtype=vl_embs.dtype,
+        )
+        state_features = self.state_encoder(state) if state is not None else None
+        dt = 1.0 / self.num_inference_timesteps
+        for step in range(self.num_inference_timesteps):
+            timestep = int(step / self.num_inference_timesteps * self.num_timestep_buckets)
+            timesteps = torch.full((actions.shape[0],), timestep, device=actions.device, dtype=torch.long)
+            velocity = self._predict_velocity_loopcd(
+                vl_embs, actions, timesteps, state_features, mask, num_loops, options,
+            )
+            actions = actions + dt * velocity
+        return actions
+
     @torch.no_grad()
-    def predict_action(self, vl_embs, state=None, encoder_attention_mask=None, num_loops=None):
+    def predict_action(self, vl_embs, state=None, encoder_attention_mask=None, num_loops=None, **loopcd_options):
+        loops = self.model.num_loops if num_loops is None else num_loops
+        options = resolve_loopcd_options(loops, **loopcd_options)
+        if options is not None:
+            return self._predict_action_loopcd(vl_embs, state, encoder_attention_mask, loops, options)
         actions = torch.randn(
             vl_embs.shape[0], self.action_horizon, self.action_dim,
             device=vl_embs.device, dtype=vl_embs.dtype,

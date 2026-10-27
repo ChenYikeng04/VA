@@ -87,5 +87,8 @@ class VisionCLIPLoopedGR00T(baseframework):
             examples = [examples]
         condition, state = self._encode_condition(examples)
         with torch.autocast(condition.device.type, dtype=torch.float32):
-            actions = self.action_model.predict_action(condition, state, num_loops=kwargs.get("num_loops"))
+            actions = self.action_model.predict_action(
+                condition, state, num_loops=kwargs.get("num_loops"),
+                **{key: value for key, value in kwargs.items() if key.startswith("loopcd_")},
+            )
         return {"normalized_actions": actions.cpu().float().numpy()}

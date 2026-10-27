@@ -17,7 +17,7 @@ config_yaml=./Bench/Robotwin/train_files/vision_clip_looped_robotwin.yaml
 #   gated|xsa_self_gated_cross|xsa_self|none) ;;
 #   *) echo "Unsupported attention_modulation: ${attention_modulation}" >&2; exit 1 ;;
 # esac
-attention_modulation=xsa_self_gated_cross
+attention_modulation=none
 run_root_dir=./playground/Checkpoints/CLIPLoopedGR00T/RoboTwin
 # With no override, YAML remains the source of truth (500 trajectories by default).
 num_trajectories=${1:-${NUM_TRAJECTORIES:-}}
