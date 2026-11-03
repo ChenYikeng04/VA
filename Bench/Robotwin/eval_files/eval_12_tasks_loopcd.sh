@@ -321,7 +321,14 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 export PYTHONPATH="${REPO_ROOT}/Policy:${REPO_ROOT}:${SCRIPT_DIR}:${PYTHONPATH:-}"
 INFERENCE_CONFIG="$("${HIVEBENCH_PYTHON}" "${REPO_ROOT}/Policy/deployment/model_server/server_policy_loopcd.py" \
     --ckpt_path "${CKPT_PATH}" --print-inference-config "${LOOPCD_ARGS[@]}")" || die "Invalid LoopCD configuration."
-LOOPCD_TAG="$("${HIVEBENCH_PYTHON}" -c 'import json,sys; c=json.loads(sys.argv[1]); print(c["loopcd_mode"]+"_"+c["loopcd_strength_type"])' "${INFERENCE_CONFIG}")"
+LOOPCD_TAG="$("${HIVEBENCH_PYTHON}" -c '
+import json, sys
+c = json.loads(sys.argv[1])
+tag = "{loopcd_mode}_{loopcd_strength_type}_loops{num_loops}".format(**c)
+if c["loopcd_strength_type"] == "fixed":
+    tag += "_strength" + str(c["loopcd_strength"])
+print(tag)
+' "${INFERENCE_CONFIG}")"
 
 
 parse_gpu_list "${SERVER_GPUS_RAW}" SERVER_GPUS

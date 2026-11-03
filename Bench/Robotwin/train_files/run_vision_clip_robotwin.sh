@@ -23,7 +23,7 @@ fi
 if [[ -n "${trajectory_subset_seed}" ]]; then
   data_override_args+=(--datasets.vla_data.trajectory_subset_seed "${trajectory_subset_seed}")
 fi
-run_id=dinov2_gr00t_layer12
+run_id=dinov2_gr00t_layer16_bs16
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"

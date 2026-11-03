@@ -240,6 +240,12 @@ class VLATrainer(TrainerUtils):
         self.accelerator.load_state(checkpoint_path)
         self.accelerator.print(f"Resumed from checkpoint: {checkpoint_path}")
 
+    def _save_full_config(self):
+        config = self.config
+        if isinstance(config, AccessTrackedConfig):
+            config = OmegaConf.create(config.to_dict(resolve=True))
+        OmegaConf.save(config, Path(self.config.output_dir) / "config.yaml")
+
     def _save_checkpoint(self):
         """save current training state"""
 
@@ -266,7 +272,9 @@ class VLATrainer(TrainerUtils):
                 f.write(json.dumps(summary_data) + "\n")
             self.accelerator.print(f" Checkpoint saved at {checkpoint_path}")
             #  Save accessed configuration only
-            if isinstance(self.config, AccessTrackedConfig):
+            if self.config.trainer.get("save_full_config", False):
+                self._save_full_config()
+            elif isinstance(self.config, AccessTrackedConfig):
                 logger.info(" Saving accessed configuration...")
                 output_dir = Path(self.config.output_dir)
                 # self.config.save_accessed_config(
@@ -473,7 +481,7 @@ class VLATrainer(TrainerUtils):
                 output_dict = self.model.forward(batch_vla)
 
                 action_loss = output_dict["action_loss"]
-                total_loss = action_loss
+                total_loss = output_dict.get("loss_total", action_loss)
 
             # VLA backward propagation
             self.accelerator.backward(total_loss)
@@ -486,9 +494,12 @@ class VLATrainer(TrainerUtils):
             self.optimizer.step()
             self.lr_scheduler.step()
 
-        return {
-            "action_dit_loss": action_loss.item(),
-        }
+        metrics = {"action_dit_loss": action_loss.detach().item()}
+        for key in ("loss_total", "future_visual_loss"):
+            if key in output_dict:
+                metrics[key] = output_dict[key].detach().item()
+        metrics.update({key: value.detach().item() for key, value in output_dict.get("loss_metrics", {}).items()})
+        return metrics
 
     def _finalize_training(self):
         """training end processing"""
@@ -506,6 +517,8 @@ class VLATrainer(TrainerUtils):
                 torch.save(state_dict, os.path.join(final_checkpoint, "pytorch_model.pt"))
             else:
                 raise ValueError(f"Unsupported save_format `{save_format}`. Expected `pt` or `safetensors`.")
+            if self.config.trainer.get("save_full_config", False):
+                self._save_full_config()
             logger.info(f"Training complete. Final model saved at {final_checkpoint}")
 
 

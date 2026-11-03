@@ -4,9 +4,13 @@
 # Modified by [Jinhui YE/ HKUST University] in [2025]. 
 # Modification: [suport topdowm processing, suport param from config].
 
+from copy import deepcopy
 from pathlib import Path
 from typing import Sequence
+
+import numpy as np
 from omegaconf import OmegaConf
+from PIL import Image
 
 from hivebench.dataloader.gr00t_lerobot.datasets import LeRobotSingleDataset, LeRobotMixtureDataset
 from hivebench.dataloader.gr00t_lerobot.registry import DATASET_NAMED_MIXTURES, ROBOT_TYPE_CONFIG_MAP, ROBOT_TYPE_TO_EMBODIMENT_TAG
@@ -14,6 +18,27 @@ from hivebench.dataloader.gr00t_lerobot.embodiment_tags import EmbodimentTag
 
 def collate_fn(batch):
     return batch
+
+
+class FutureVisionLeRobotSingleDataset(LeRobotSingleDataset):
+    def get_step_data(self, trajectory_id: int, base_index: int) -> dict:
+        data = super().get_step_data(trajectory_id, base_index)
+        offset = self.data_cfg.get("future_obs_offset", 15)
+        length = self.trajectory_lengths[self.get_trajectory_index(trajectory_id)]
+        data["_future_valid"] = np.full(
+            len(self.modality_keys["video"]), 0 <= base_index + offset < length, dtype=np.bool_,
+        )
+        return data
+
+    def _pack_sample(self, data: dict) -> dict:
+        sample = super()._pack_sample(data)
+        sample["future_image"] = [
+            Image.fromarray(data[key][1]).resize((224, 224))
+            for key in self.modality_keys["video"]
+        ]
+        sample["future_valid"] = data["_future_valid"]
+        return sample
+
 
 def make_LeRobotSingleDataset(
     data_root_dir: Path | str,
@@ -43,7 +68,13 @@ def make_LeRobotSingleDataset(
         embodiment_tag = ROBOT_TYPE_TO_EMBODIMENT_TAG[robot_type]
     
     video_backend = data_cfg.get("video_backend", "decord") if data_cfg else "torchvision_av"
-    return LeRobotSingleDataset(
+    dataset_cls = LeRobotSingleDataset
+    if data_cfg and data_cfg.get("load_future_observations", False):
+        modality_config = deepcopy(modality_config)
+        modality_config["video"].delta_indices = [0, data_cfg.get("future_obs_offset", 15)]
+        modality_config["video"].modality_keys = list(data_cfg.camera_keys)
+        dataset_cls = FutureVisionLeRobotSingleDataset
+    return dataset_cls(
         dataset_path=dataset_path,
         modality_configs=modality_config,
         transforms=transforms,
