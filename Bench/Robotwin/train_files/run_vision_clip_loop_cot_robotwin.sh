@@ -5,14 +5,15 @@ script_path=$(realpath "${BASH_SOURCE[0]}")
 project_root=$(cd "$(dirname "${script_path}")/../../.." && pwd)
 cd "${project_root}"
 export PYTHONPATH="${project_root}:${project_root}/Policy${PYTHONPATH:+:${PYTHONPATH}}"
-export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3}
+export CUDA_VISIBLE_DEVICES=0,1,2,3
 
 config_yaml=./Bench/Robotwin/train_files/vision_clip_loop_cot_robotwin.yaml
-attention_modulation=$(python -c \
-  'import sys; from omegaconf import OmegaConf; print(OmegaConf.load(sys.argv[1]).framework.action_model.attention_modulation)' \
-  "${config_yaml}")
-run_root_dir=./playground/Checkpoints/CLIPLoopCoTGR00T/RoboTwin
-run_id="dinov2_loop_cot_gr00t_layer16_${attention_modulation}"
+# attention_modulation=$(python -c \
+#   'import sys; from omegaconf import OmegaConf; print(OmegaConf.load(sys.argv[1]).framework.action_model.attention_modulation)' \
+#   "${config_yaml}")
+attention_modulation=none
+run_root_dir=./playground/Checkpoints/CLIPLoopCoT/RoboTwin
+run_id="dinov2_loop_cot_layer16_${attention_modulation}"
 override_args=()
 if [[ -n "${VISION_MODEL:-}" ]]; then
   override_args+=(--framework.vision_model "${VISION_MODEL}")
@@ -34,5 +35,6 @@ accelerate launch \
   Policy/hivebench/training/train.py \
   --config_yaml "${config_yaml}" \
   "${override_args[@]}" \
+  --framework.action_model.attention_modulation "${attention_modulation}" \
   --run_root_dir "${run_root_dir}" \
   --run_id "${run_id}"

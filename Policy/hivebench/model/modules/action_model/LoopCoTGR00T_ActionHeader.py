@@ -200,7 +200,7 @@ class LoopCoTFlowmatchingActionHead(nn.Module):
         self.num_timestep_buckets = config.num_timestep_buckets
 
     def _build_input_tokens(self, actions, timesteps, visual_noise):
-        features = self.action_encoder(actions.to(self.action_encoder.layer1.weight.dtype), timesteps)
+        features = self.action_encoder(actions, timesteps)
         if self.config.add_pos_embed:
             positions = torch.arange(self.action_horizon, device=actions.device)
             features = features + self.position_embedding(positions)[None].to(features.dtype)

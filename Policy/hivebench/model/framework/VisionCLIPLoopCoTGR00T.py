@@ -1,7 +1,5 @@
 """Three-view vision-language conditioning for the Loop-CoT action expert."""
 
-from contextlib import nullcontext
-
 import numpy as np
 import torch
 from PIL import Image
@@ -89,28 +87,24 @@ class VisionCLIPLoopCoTGR00T(baseframework):
     def forward(self, examples=None, **kwargs):
         condition, mask = self._encode_condition(examples)
         targets = self._encode_future_targets(examples)
-        actions = torch.as_tensor(
-            np.asarray([example["action"] for example in examples]), device=condition.device, dtype=torch.float32,
-        )[:, -self.chunk_len:]
-        valid = torch.as_tensor(
-            np.asarray([example["future_valid"] for example in examples]), device=condition.device,
-        )
-        repeats = self.config.framework.action_model.repeated_diffusion_steps
-        return self.action_model(
-            condition.repeat(repeats, 1, 1), actions.repeat(repeats, 1, 1),
-            targets.repeat(repeats, 1, 1), valid.repeat(repeats, 1), mask.repeat(repeats, 1, 1, 1),
-        )
+        with torch.autocast(condition.device.type, dtype=torch.float32):
+            actions = torch.as_tensor(
+                np.asarray([example["action"] for example in examples]), device=condition.device, dtype=torch.float32,
+            )[:, -self.chunk_len:]
+            valid = torch.as_tensor(
+                np.asarray([example["future_valid"] for example in examples]), device=condition.device,
+            )
+            repeats = self.config.framework.action_model.repeated_diffusion_steps
+            return self.action_model(
+                condition.repeat(repeats, 1, 1), actions.repeat(repeats, 1, 1),
+                targets.repeat(repeats, 1, 1), valid.repeat(repeats, 1), mask.repeat(repeats, 1, 1, 1),
+            )
 
     @torch.inference_mode()
     def predict_action(self, examples, num_loops=None, use_ddim=False, num_ddim_steps=None, **kwargs):
         if not isinstance(examples, list):
             examples = [examples]
-        weight = self.action_model.action_encoder.layer1.weight
-        context = (
-            torch.autocast("cuda", dtype=weight.dtype)
-            if weight.is_cuda and weight.dtype in (torch.float16, torch.bfloat16) else nullcontext()
-        )
-        with context:
-            condition, mask = self._encode_condition(examples)
+        condition, mask = self._encode_condition(examples)
+        with torch.autocast(condition.device.type, dtype=torch.float32):
             actions = self.action_model.predict_action(condition, mask, num_loops=num_loops)
         return {"normalized_actions": actions.cpu().float().numpy()}
