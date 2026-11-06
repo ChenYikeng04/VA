@@ -308,7 +308,7 @@ class VLATrainer(TrainerUtils):
                     f.write(json.dumps(metrics) + "\n")
 
     def _plot_loss_curve(self):
-        ' plot loss curve function.'
+        """Plot action-loss overview, detail views, and optional diagnostics."""
         if not self.accelerator.is_main_process:
             return
 
@@ -316,41 +316,99 @@ class VLATrainer(TrainerUtils):
         if not os.path.exists(loss_log_path):
             return
 
-        steps, losses = [], []
+        records = []
         with open(loss_log_path, "r") as f:
             for line in f:
                 try:
                     record = json.loads(line.strip())
                     if "step" in record and "action_dit_loss" in record:
-                        steps.append(record["step"])
-                        losses.append(record["action_dit_loss"])
-                except Exception:
+                        records.append(record)
+                except json.JSONDecodeError:
                     continue
 
-        if len(steps) < 2:
+        if len(records) < 2:
             return
 
-        fig, ax = plt.subplots(figsize=(10, 4))
-        ax.plot(steps, losses, linewidth=0.8, alpha=0.6, color="steelblue", label="action_dit_loss")
+        records.sort(key=lambda record: record["step"])
+        smoothing_steps = 2000
 
-        
-        if len(losses) >= 20:
-            window = min(100, len(losses) // 5)
-            smoothed = np.convolve(losses, np.ones(window) / window, mode="valid")
-            smoothed_steps = steps[window - 1:]
-            ax.plot(smoothed_steps, smoothed, linewidth=1.5, color="crimson", label=f"smoothed (w={window})")
+        def plot_metric(ax, key, start=0, color="steelblue", label=None):
+            points = [(record["step"], record[key]) for record in records if key in record]
+            if not points:
+                return
+            steps, losses = np.asarray(points, dtype=float).T
+            # Average in loss space over (step - smoothing_steps, step].
+            left = np.searchsorted(steps, steps - smoothing_steps, side="right")
+            right = np.arange(1, len(steps) + 1)
+            cumulative = np.concatenate(([0.0], np.cumsum(losses)))
+            smoothed = (cumulative[right] - cumulative[left]) / (right - left)
+            visible = steps >= start
+            if not visible.any():
+                return
+            ax.plot(steps[visible], losses[visible], linewidth=0.7, alpha=0.35,
+                    color=color, label="_nolegend_" if label else key)
+            ax.plot(steps[visible], smoothed[visible], linewidth=1.4,
+                    color=color if label else "crimson",
+                    label=label or f"mean ({smoothing_steps:,} steps)")
 
-        ax.set_xlabel("step")
-        ax.set_ylabel("loss")
-        ax.set_title(f"DinoPI Training Loss — {self.config.run_id}")
-        ax.legend()
-        ax.grid(True, alpha=0.3)
-        plt.tight_layout()
+        def save_plot(fig, axes, filename):
+            for ax in axes.flat:
+                ax.set_xlabel("step")
+                ax.set_ylabel("loss")
+                ax.grid(True, alpha=0.3)
+                if ax.lines:
+                    ax.legend(fontsize=8)
+                else:
+                    ax.text(0.5, 0.5, "No samples in this range", ha="center",
+                            va="center", transform=ax.transAxes)
+            fig.tight_layout(rect=(0, 0, 1, 0.94))
+            save_path = os.path.join(self.config.output_dir, filename)
+            fig.savefig(save_path, dpi=120)
+            plt.close(fig)
+            self.accelerator.print(f" Loss curve saved at {save_path}")
 
-        save_path = os.path.join(self.config.output_dir, "loss_curve.png")
-        plt.savefig(save_path, dpi=120)
-        plt.close(fig)
-        self.accelerator.print(f" Loss curve saved at {save_path}")
+        last_step = records[-1]["step"]
+        warmup = self.config.trainer.num_warmup_steps
+        tail_start = 0.8 * last_step
+        fig, axes = plt.subplots(1, 3, figsize=(18, 4.5))
+        for ax, start, title in zip(
+            axes, (0, warmup, tail_start),
+            ("Full training (log scale)", f"After warmup (step >= {warmup:,})",
+             "Final 20% of training"),
+        ):
+            plot_metric(ax, "action_dit_loss", start=start)
+            ax.set_title(title)
+        axes[0].set_yscale("log")
+        fig.suptitle(f"HIVE-Bench Training Loss — {self.config.run_id}")
+        save_plot(fig, axes, "loss_curve.png")
+
+        keys = {key for record in records for key in record}
+        exit_ids = sorted({int(key.split("/")[0][5:]) for key in keys
+                           if re.fullmatch(r"exit_\d+/(action_loss|future_visual_loss)", key)})
+        if not ({"loss_total", "future_visual_loss"} & keys or exit_ids):
+            return
+
+        fig, axes = plt.subplots(2, 2, figsize=(14, 8))
+        for ax, key, title in zip(
+            axes[0], ("loss_total", "future_visual_loss"),
+            ("Total loss", "Future visual loss"),
+        ):
+            plot_metric(ax, key)
+            ax.set_title(title)
+        for ax, metric, title in zip(
+            axes[1], ("action_loss", "future_visual_loss"),
+            ("Action loss by exit", "Future visual loss by exit"),
+        ):
+            for index, exit_id in enumerate(exit_ids):
+                plot_metric(ax, f"exit_{exit_id}/{metric}", color=f"C{index % 10}",
+                            label=f"Exit {exit_id}")
+            ax.set_title(title)
+        for ax in axes.flat:
+            ax.set_yscale("log")
+        fig.suptitle(f"HIVE-Bench Loss Diagnostics — {self.config.run_id}\n"
+                     f"Faint: raw; solid: {smoothing_steps:,}-step mean")
+        save_plot(fig, axes, "loss_diagnostics.png")
+
     def _create_data_iterators(self):
         """create data iterators"""
         self.vla_iter = iter(self.vla_train_dataloader)
