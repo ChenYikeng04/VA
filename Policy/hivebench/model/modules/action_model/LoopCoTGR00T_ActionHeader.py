@@ -12,14 +12,17 @@ from .GR00T_ActionHeader import ActionEncoder, DiTConfig, MLP
 from .LoopedGR00T_ActionHeader import LoopedDiT
 
 
-def build_group_attention_mask(action_group_ids, global_token_count, device, dtype):
-    """Groups are causal; positions inside a group are bidirectional."""
+def build_group_attention_mask(
+    action_group_ids, global_token_count, device, dtype, future_token_access="latest_only",
+):
+    """Direct action attention is group-causal and internally bidirectional; global access is configurable."""
     length = global_token_count + action_group_ids.numel()
     allowed = torch.ones(length, length, device=device, dtype=torch.bool)
-    # Old groups cannot receive newer information through updated global tokens.
-    allowed[global_token_count:, :global_token_count] = (
-        action_group_ids == action_group_ids[-1]
-    )[:, None]
+    if future_token_access == "latest_only":
+        # Block newer information from reaching old groups through global tokens.
+        allowed[global_token_count:, :global_token_count] = (
+            action_group_ids == action_group_ids[-1]
+        )[:, None]
     allowed[global_token_count:, global_token_count:] = (
         action_group_ids[:, None] >= action_group_ids[None, :]
     )
@@ -98,11 +101,17 @@ class LoopCoTTransformerBlock(nn.Module):
 
 
 class LoopCoTDiT(LoopedDiT):
-    def __init__(self, global_token_count, action_horizon, group_pe_scale, **kwargs):
+    def __init__(
+        self, global_token_count, action_horizon, group_pe_scale,
+        future_token_access="latest_only", **kwargs,
+    ):
+        if future_token_access not in ("latest_only", "all_groups"):
+            raise ValueError("future_token_access must be latest_only or all_groups.")
         super().__init__(**kwargs)
         self.global_token_count = global_token_count
         self.action_horizon = action_horizon
         self.group_pe_scale = group_pe_scale
+        self.future_token_access = future_token_access
         self.transformer_blocks = nn.ModuleList(
             LoopCoTTransformerBlock(block) for block in self.transformer_blocks
         )
@@ -110,6 +119,7 @@ class LoopCoTDiT(LoopedDiT):
     def _run_blocks(self, hidden, start, stop, condition, temb, mask, action_group_ids):
         self_mask = build_group_attention_mask(
             action_group_ids, self.global_token_count, hidden.device, hidden.dtype,
+            self.future_token_access,
         )
         position = build_group_position(
             action_group_ids, self.global_token_count, self.inner_dim, self.group_pe_scale,

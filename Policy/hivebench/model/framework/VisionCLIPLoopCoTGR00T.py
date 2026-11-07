@@ -36,16 +36,7 @@ class VisionCLIPLoopCoTGR00T(baseframework):
         self.future_action_window_size = action_config.future_action_window_size
         self.past_action_window_size = action_config.past_action_window_size
         self.chunk_len = action_config.action_horizon
-        self.vision_encoder.requires_grad_(False).eval()
-        self.text_encoder.requires_grad_(False).eval()
 
-    def train(self, mode=True):
-        super().train(mode)
-        self.vision_encoder.eval()
-        self.text_encoder.eval()
-        return self
-
-    @torch.no_grad()
     def _encode_images_by_view(self, batch_images):
         images = []
         for views in batch_images:
@@ -69,8 +60,7 @@ class VisionCLIPLoopCoTGR00T(baseframework):
         text_inputs = self.text_tokenizer(
             [example["lang"] for example in examples], padding=True, truncation=True, return_tensors="pt",
         ).to(image_hidden.device)
-        with torch.no_grad():
-            text_hidden = self.text_encoder(**text_inputs).last_hidden_state
+        text_hidden = self.text_encoder(**text_inputs).last_hidden_state
         text_hidden = self.text_projector(text_hidden)
         condition = torch.cat((image_hidden, text_hidden.to(image_hidden.dtype)), dim=1)
         valid = torch.cat((
@@ -80,6 +70,7 @@ class VisionCLIPLoopCoTGR00T(baseframework):
         mask = torch.zeros_like(valid, dtype=condition.dtype).masked_fill(~valid, float("-inf"))
         return condition, mask[:, None, None]
 
+    @torch.no_grad()
     def _encode_future_targets(self, examples):
         patches = self._encode_images_by_view([example["future_image"] for example in examples])
         return patches.float().mean(dim=2).detach()
