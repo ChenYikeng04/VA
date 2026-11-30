@@ -7,6 +7,7 @@ from PIL import Image
 from transformers import CLIPTextModel, CLIPTokenizer
 
 from hivebench.model.framework.base_framework import baseframework
+from hivebench.model.framework.share_tools import resolve_action_train_dtype
 from hivebench.model.modules.action_model.GR00T_ActionHeader import FlowmatchingActionHead, get_action_model
 from hivebench.model.tools import FRAMEWORK_REGISTRY
 
@@ -16,6 +17,7 @@ class VisionCLIPGR00T(baseframework):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        self._action_train_dtype = resolve_action_train_dtype(config.framework.action_model)
 
         self.vision_model_name = config.framework.get('vision_model', 'facebook/dinov3-vitb16-pretrain-lvd1689m')
         self.clip_model_name = config.framework.get('clip_model', config.framework.get('text_model', 'openai/clip-vit-base-patch32'))
@@ -105,7 +107,7 @@ class VisionCLIPGR00T(baseframework):
 
         last_hidden = self._build_last_hidden(batch_images, instructions)
 
-        with torch.autocast("cuda", dtype=torch.float32):
+        with torch.autocast("cuda", dtype=self._action_train_dtype):
             actions = torch.tensor(np.array(actions), device=last_hidden.device, dtype=last_hidden.dtype)
             actions_target = actions[:, -(self.future_action_window_size + 1) :, :]
 

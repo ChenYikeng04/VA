@@ -28,6 +28,10 @@ fi
 if [[ -n "${TRAJECTORY_SUBSET_SEED:-}" ]]; then
   override_args+=(--datasets.vla_data.trajectory_subset_seed "${TRAJECTORY_SUBSET_SEED}")
 fi
+train_compute_dtype="${ACTION_TRAIN_COMPUTE_DTYPE:-legacy}"
+if [[ "${train_compute_dtype}" == bf16 ]]; then
+  run_id+="_action_bf16"
+fi
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"
 cp "${script_path}" "${output_dir}/"
@@ -37,6 +41,7 @@ accelerate launch \
   --main_process_port "${MAIN_PROCESS_PORT:-29501}" \
   Policy/hivebench/training/train.py \
   --config_yaml "${config_yaml}" \
+  --framework.action_model.train_compute_dtype "${train_compute_dtype}" \
   --framework.vision_model "${vision_model}" \
   --framework.action_model.future_token_access "${future_token_access}" \
   "${override_args[@]}" \

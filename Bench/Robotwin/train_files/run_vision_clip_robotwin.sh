@@ -3,7 +3,7 @@
 # Run from the HIVE-Bench root. An optional first argument overrides YAML trajectory count.
 Framework_name=VisionCLIPGR00T
 freeze_module_list='text_encoder,vision_encoder'
-DIT_TYPE=DiT-B
+DIT_TYPE=DiT-S
 VISION_MODEL=${VISION_MODEL:-}
 vision_model_args=()
 if [[ -n "${VISION_MODEL}" ]]; then
@@ -23,17 +23,22 @@ fi
 if [[ -n "${trajectory_subset_seed}" ]]; then
   data_override_args+=(--datasets.vla_data.trajectory_subset_seed "${trajectory_subset_seed}")
 fi
-run_id=dinov2_gr00t_layer16_bs16
-export CUDA_VISIBLE_DEVICES=0,1,2,3
+run_id=dinov2_gr00t_layer8_DiT-S_80k
+export CUDA_VISIBLE_DEVICES=2,3
+train_compute_dtype=bf16 # legacy or bf16
+if [[ "${train_compute_dtype}" == bf16 ]]; then
+  run_id+="_action_bf16"
+fi
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"
 cp "$0" "${output_dir}/"
 accelerate launch \
   --config_file Policy/hivebench/config/deepseeds/deepspeed_zero2.yaml \
-  --num_processes 4 \
+  --num_processes 2 \
   --main_process_port 29501 \
   Policy/hivebench/training/train.py \
   --config_yaml "${config_yaml}" \
+  --framework.action_model.train_compute_dtype "${train_compute_dtype}" \
   --framework.name "${Framework_name}" \
   --framework.action_model.action_model_type "${DIT_TYPE}" \
   "${vision_model_args[@]}" \

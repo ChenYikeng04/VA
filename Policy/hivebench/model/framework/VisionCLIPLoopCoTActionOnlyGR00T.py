@@ -8,6 +8,7 @@ from transformers import CLIPTextModel, CLIPTokenizer
 
 from hivebench.model.framework.base_framework import baseframework
 from hivebench.model.framework.VisionGR00T import _build_vision_encoder
+from hivebench.model.framework.share_tools import resolve_action_train_dtype
 from hivebench.model.modules.action_model.LoopCoTActionOnlyGR00T_ActionHeader import (
     LoopCoTActionOnlyFlowmatchingActionHead,
 )
@@ -19,6 +20,7 @@ class VisionCLIPLoopCoTActionOnlyGR00T(baseframework):
     def __init__(self, config):
         super().__init__()
         self.config = config
+        self._action_train_dtype = resolve_action_train_dtype(config.framework.action_model)
         encoder_name = config.framework.vision_model
         if encoder_name == "facebook/dinov3-vitb16-pretrain-lvd1689m":
             encoder_name = "dinov3"
@@ -68,7 +70,7 @@ class VisionCLIPLoopCoTActionOnlyGR00T(baseframework):
 
     def forward(self, examples=None, **kwargs):
         condition, mask = self._encode_condition(examples)
-        with torch.autocast(condition.device.type, dtype=torch.float32):
+        with torch.autocast(condition.device.type, dtype=self._action_train_dtype):
             actions = torch.as_tensor(
                 np.asarray([example["action"] for example in examples]), device=condition.device, dtype=condition.dtype,
             )[:, -self.chunk_len:]

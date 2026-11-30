@@ -94,6 +94,11 @@ def dict_to_namespace(d):
     return OmegaConf.create(d)
 
 
+def resolve_action_train_dtype(action_config):
+    mode = action_config.get("train_compute_dtype", "legacy")
+    return {"legacy": torch.float32, "bf16": torch.bfloat16}[mode]
+
+
 def _to_omegaconf(x: Any):
     """
     Convert diverse input types into an OmegaConf object.

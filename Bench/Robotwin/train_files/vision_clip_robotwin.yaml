@@ -33,7 +33,7 @@ framework:
       final_dropout: true
       interleave_self_attention: true
       norm_type: ada_norm
-      num_layers: 16 
+      num_layers: 8 # initial 16 
       positional_embeddings: null
 datasets:
   vla_data:
@@ -44,7 +44,7 @@ datasets:
     action_mode: abs
     sequential_step_sampling: false
     default_image_resolution: [3, 224, 224]
-    per_device_batch_size: 16 # initial 32
+    per_device_batch_size: 64 # initial 32
     load_all_data_for_training: true
     # AgilexDataConfig order: high camera, left wrist, right wrist.
     obs: ["image_0", "image_1", "image_2"]
@@ -55,8 +55,8 @@ datasets:
     trajectory_subset_seed: 42
 trainer:
   epochs: 100
-  max_train_steps: 100000
-  num_warmup_steps: 5000
+  max_train_steps: 80000 # initial 100000
+  num_warmup_steps: 5000 # initial 5000
   save_interval: 100000
   eval_interval: 999999
   learning_rate:
@@ -82,5 +82,5 @@ trainer:
     eps: 1.0e-08
     weight_decay: 1.0e-08
   is_resume: false
-  enable_gradient_checkpointing: true
+  enable_gradient_checkpointing: false
   enable_mixed_precision_training: true
