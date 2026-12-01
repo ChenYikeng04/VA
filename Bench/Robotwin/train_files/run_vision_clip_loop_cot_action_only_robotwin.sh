@@ -1,25 +1,24 @@
 #!/bin/bash
-# FUTURE_TOKEN_ACCESS: latest_only or all_groups. First argument: trajectories per task.
+# First argument: trajectories per task.
+# Optional overrides: DIT_TYPE=DiT-S LOOP_SPLIT='[2,4,2]' PER_DEVICE_BATCH_SIZE=8.
 set -e
 script_path=$(realpath "${BASH_SOURCE[0]}")
 project_root=$(cd "$(dirname "${script_path}")/../../.." && pwd)
 cd "${project_root}"
 export PYTHONPATH="${project_root}:${project_root}/Policy${PYTHONPATH:+:${PYTHONPATH}}"
-export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1,2,3}
+export CUDA_VISIBLE_DEVICES=4,5,6,7
 
 config_yaml=./Bench/Robotwin/train_files/vision_clip_loop_cot_action_only_robotwin.yaml
-read -r vision_model future_token_access < <(
-  python - "${config_yaml}" <<'PY'
-import sys
-from omegaconf import OmegaConf
-cfg = OmegaConf.load(sys.argv[1])
-print(cfg.framework.vision_model, cfg.framework.action_model.future_token_access)
-PY
-)
-future_token_access=${FUTURE_TOKEN_ACCESS:-${future_token_access}}
-vision_model=${VISION_MODEL:-${vision_model}}
+vision_model=dinov2
+dit_type=DiT-S
+loop_split="[2,4,2]"
+per_device_batch_size=32
+
+loop_split=${loop_split//[[:space:]]/}
+IFS=, read -r pre_layers core_layers coda_layers <<< "${loop_split:1:-1}"
+num_layers=$((pre_layers + core_layers + coda_layers))
 run_root_dir=./playground/Checkpoints/CLIPLoopCoTActionOnly/RoboTwin
-run_id="${vision_model//\//_}_loop_cot_action_only_layer16_none_future_${future_token_access}"
+run_id="${vision_model//\//_}_LoopCoT_${pre_layers}-${core_layers}-${coda_layers}_${dit_type}"
 override_args=()
 num_trajectories=${1:-${NUM_TRAJECTORIES:-}}
 if [[ -n "${num_trajectories}" ]]; then
@@ -28,7 +27,7 @@ fi
 if [[ -n "${TRAJECTORY_SUBSET_SEED:-}" ]]; then
   override_args+=(--datasets.vla_data.trajectory_subset_seed "${TRAJECTORY_SUBSET_SEED}")
 fi
-train_compute_dtype="${ACTION_TRAIN_COMPUTE_DTYPE:-legacy}"
+train_compute_dtype=bf16
 if [[ "${train_compute_dtype}" == bf16 ]]; then
   run_id+="_action_bf16"
 fi
@@ -37,13 +36,16 @@ mkdir -p "${output_dir}"
 cp "${script_path}" "${output_dir}/"
 accelerate launch \
   --config_file Policy/hivebench/config/deepseeds/deepspeed_zero2.yaml \
-  --num_processes "${NUM_PROCESSES:-4}" \
-  --main_process_port "${MAIN_PROCESS_PORT:-29501}" \
+  --num_processes 4 \
+  --main_process_port 29503 \
   Policy/hivebench/training/train.py \
   --config_yaml "${config_yaml}" \
   --framework.action_model.train_compute_dtype "${train_compute_dtype}" \
   --framework.vision_model "${vision_model}" \
-  --framework.action_model.future_token_access "${future_token_access}" \
+  --framework.action_model.action_model_type "${dit_type}" \
+  --framework.action_model.loop_split "${loop_split}" \
+  --framework.action_model.diffusion_model_cfg.num_layers "${num_layers}" \
+  --datasets.vla_data.per_device_batch_size "${per_device_batch_size}" \
   "${override_args[@]}" \
   --run_root_dir "${run_root_dir}" \
   --run_id "${run_id}"

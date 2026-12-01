@@ -1,4 +1,4 @@
-run_id: dinov2_loop_cot_action_only_layer16_none_future_latest_only
+run_id: dinov2_loop_cot_action_only_layer16_none_frozen_history
 run_root_dir: playground/Checkpoints/CLIPLoopCoTActionOnly/RoboTwin
 seed: 42
 trackers: [jsonl]
@@ -14,8 +14,6 @@ framework:
     num_loops: 4
     deep_supervision: true
     attention_modulation: none
-    # all_groups allows history to read shared future tokens; action groups remain directly causal.
-    future_token_access: latest_only
     hidden_size: 768
     add_pos_embed: true
     max_seq_len: 1024
@@ -25,7 +23,7 @@ framework:
     action_horizon: 16
     past_action_window_size: 0
     num_target_vision_tokens: 32
-    group_pe_scale: 0.02
+    group_pe_scale: 0.20
     intermediate_loss_weight: 1.0
     repeated_diffusion_steps: 8
     noise_beta_alpha: 1.5

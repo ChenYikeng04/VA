@@ -1,11 +1,64 @@
 """Loop-CoT action prediction without future visual tokens or visual supervision."""
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.distributions import Beta
 
 from .GR00T_ActionHeader import ActionEncoder, DiTConfig, MLP
 from .LoopCoTGR00T_ActionHeader import LoopCoTDiT
+
+
+class LoopCoTActionOnlyDiT(LoopCoTDiT):
+    def _build_group_position(self, action_group_ids):
+        channels = torch.arange(0, self.inner_dim, 2, device=action_group_ids.device, dtype=torch.float32)
+        frequencies = 16.0 ** (-channels / self.inner_dim)
+        phase = 4.0 * (action_group_ids[:, None] - 1) * frequencies
+        position = torch.stack((phase.sin(), phase.cos()), dim=-1).flatten(1)[:, :self.inner_dim]
+        position = position.masked_fill(action_group_ids[:, None] == 1, 0)
+        position = F.normalize(position, dim=-1) * (self.inner_dim ** 0.5 * self.group_pe_scale)
+        return F.pad(position, (0, 0, self.global_token_count, 0))[None]
+
+    def _run_blocks(self, hidden, start, stop, condition, temb, mask, action_group_ids, history=None):
+        self_mask = position = None
+        if history is not None:
+            # Only the core calls with more than one action group need group positions.
+            future_count = self.global_token_count
+            query_length = hidden.shape[1]
+            history_length = history.shape[1]
+            self_mask = hidden.new_zeros((1, 1, query_length, query_length + history_length))
+            self_mask[..., :future_count, future_count:future_count + history_length] = -torch.inf
+            position = self._build_group_position(action_group_ids)
+        return self._apply_blocks(hidden, start, stop, condition, temb, mask, self_mask, position, history)
+
+    def forward(
+        self, hidden_states, encoder_hidden_states, timestep,
+        encoder_attention_mask=None, return_exits=False, num_loops=None,
+    ):
+        loops = self.num_loops if num_loops is None else num_loops
+        if loops < 1:
+            raise ValueError("num_loops must be positive.")
+        horizon = self.action_horizon
+        group_ids = torch.ones(horizon, device=hidden_states.device, dtype=torch.long)
+        temb = self.timestep_encoder(timestep)
+        condition = encoder_hidden_states.contiguous()
+        active = self._run_blocks(
+            hidden_states, 0, self.pre, condition, temb, encoder_attention_mask, group_ids,
+        )
+        history = None
+        outputs = []
+        for index in range(loops):
+            active = self._run_blocks(
+                active, self.pre, self.pre + self.core, condition,
+                temb, encoder_attention_mask, group_ids, history,
+            )
+            if return_exits or index == loops - 1:
+                outputs.append(self._decode(active, condition, temb, encoder_attention_mask, group_ids))
+            if index < loops - 1:
+                snapshot = active[:, -horizon:]
+                history = snapshot if history is None else torch.cat((history, snapshot), dim=1)
+                group_ids = torch.cat((group_ids, group_ids.new_full((horizon,), index + 2)))
+        return outputs if return_exits else outputs[-1]
 
 
 class LoopCoTActionOnlyFlowmatchingActionHead(nn.Module):
@@ -19,12 +72,11 @@ class LoopCoTActionOnlyFlowmatchingActionHead(nn.Module):
         self.action_horizon = config.action_horizon
         self.num_inference_timesteps = config.num_inference_timesteps
         self.deep_supervision = config.deep_supervision
-        self.model = LoopCoTDiT(
+        self.model = LoopCoTActionOnlyDiT(
             global_token_count=config.num_target_vision_tokens,
             action_horizon=self.action_horizon, group_pe_scale=config.group_pe_scale,
             loop_split=tuple(config.loop_split), num_loops=config.num_loops,
-            attention_modulation=config.attention_modulation,
-            future_token_access=config.future_token_access, **diffusion_cfg,
+            attention_modulation=config.attention_modulation, **diffusion_cfg,
         )
         self.model.gradient_checkpointing = full_config.trainer.get("enable_gradient_checkpointing", False)
         self.action_encoder = ActionEncoder(self.action_dim, width)

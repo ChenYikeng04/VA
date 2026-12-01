@@ -12,17 +12,13 @@ from .GR00T_ActionHeader import ActionEncoder, DiTConfig, MLP
 from .LoopedGR00T_ActionHeader import LoopedDiT
 
 
-def build_group_attention_mask(
-    action_group_ids, global_token_count, device, dtype, future_token_access="latest_only",
-):
-    """Direct action attention is group-causal and internally bidirectional; global access is configurable."""
+def build_group_attention_mask(action_group_ids, global_token_count, device, dtype):
+    """Action attention is group-causal, with global tokens visible to the latest group."""
     length = global_token_count + action_group_ids.numel()
     allowed = torch.ones(length, length, device=device, dtype=torch.bool)
-    if future_token_access == "latest_only":
-        # Block newer information from reaching old groups through global tokens.
-        allowed[global_token_count:, :global_token_count] = (
-            action_group_ids == action_group_ids[-1]
-        )[:, None]
+    allowed[global_token_count:, :global_token_count] = (
+        action_group_ids == action_group_ids[-1]
+    )[:, None]
     allowed[global_token_count:, global_token_count:] = (
         action_group_ids[:, None] >= action_group_ids[None, :]
     )
@@ -46,14 +42,18 @@ def build_group_position(action_group_ids, global_token_count, hidden_size, scal
 class LoopCoTAttnProcessor:
     def __call__(
         self, attn, hidden_states, encoder_hidden_states=None,
-        attention_mask=None, group_position=None,
+        attention_mask=None, group_position=None, history_slice=None,
     ):
-        batch, length, _ = hidden_states.shape
+        batch = hidden_states.shape[0]
         memory = hidden_states if encoder_hidden_states is None else encoder_hidden_states
         query_input = hidden_states
-        key_input = memory
-        if encoder_hidden_states is None and group_position is not None:
-            query_input = key_input = hidden_states + group_position.to(hidden_states.dtype)
+        if group_position is not None:
+            query_input = hidden_states + group_position.to(hidden_states.dtype)
+        key_input = query_input if encoder_hidden_states is None else memory
+        if history_slice is not None:
+            query_input = torch.cat(
+                (query_input[:, :history_slice.start], query_input[:, history_slice.stop:]), dim=1,
+            )
         query, key, value = attn.to_q(query_input), attn.to_k(key_input), attn.to_v(memory)
         head_dim = query.shape[-1] // attn.heads
         query, key, value = (
@@ -65,13 +65,14 @@ class LoopCoTAttnProcessor:
         output = F.scaled_dot_product_attention(
             query, key, value, attn_mask=attention_mask, is_causal=False,
         )
-        output = output.transpose(1, 2).reshape(batch, length, -1)
+        output = output.transpose(1, 2).reshape(batch, query_input.shape[1], -1)
         return attn.to_out[1](attn.to_out[0](output))
 
 
 class LoopCoTTransformerBlock(nn.Module):
-    def __init__(self, block):
+    def __init__(self, block, global_token_count):
         super().__init__()
+        self.global_token_count = global_token_count
         self.norm_type = block.norm_type
         self.norm1, self.attn1 = block.norm1, block.attn1
         self.norm3, self.ff = block.norm3, block.ff
@@ -80,19 +81,28 @@ class LoopCoTTransformerBlock(nn.Module):
 
     def forward(
         self, hidden_states, attention_mask, encoder_hidden_states,
-        encoder_attention_mask, temb, group_position,
+        encoder_attention_mask, temb, group_position, history=None,
     ):
+        hidden = hidden_states
+        history_slice = None
+        if history is not None:
+            future_end = self.global_token_count
+            history_slice = slice(future_end, future_end + history.shape[1])
+            hidden = torch.cat((hidden_states[:, :future_end], history, hidden_states[:, future_end:]), dim=1)
         hidden = (
-            self.norm1(hidden_states, temb) if self.norm_type == "ada_norm"
-            else self.norm1(hidden_states)
+            self.norm1(hidden, temb) if self.norm_type == "ada_norm" else self.norm1(hidden)
         )
         if self.pos_embed is not None:
             hidden = self.pos_embed(hidden)
+        if history is not None:
+            rms = torch.linalg.vector_norm(hidden.detach(), dim=-1, keepdim=True, dtype=torch.float32)
+            group_position = group_position * (rms * hidden.shape[-1] ** -0.5)
         is_self = encoder_hidden_states is None
         output = self.attn1(
             hidden, encoder_hidden_states=encoder_hidden_states,
             attention_mask=attention_mask if is_self else encoder_attention_mask,
             group_position=group_position if is_self else None,
+            history_slice=history_slice,
         )
         if self.final_dropout is not None:
             output = self.final_dropout(output)
@@ -101,35 +111,31 @@ class LoopCoTTransformerBlock(nn.Module):
 
 
 class LoopCoTDiT(LoopedDiT):
-    def __init__(
-        self, global_token_count, action_horizon, group_pe_scale,
-        future_token_access="latest_only", **kwargs,
-    ):
-        if future_token_access not in ("latest_only", "all_groups"):
-            raise ValueError("future_token_access must be latest_only or all_groups.")
+    def __init__(self, global_token_count, action_horizon, group_pe_scale, **kwargs):
         super().__init__(**kwargs)
         self.global_token_count = global_token_count
         self.action_horizon = action_horizon
         self.group_pe_scale = group_pe_scale
-        self.future_token_access = future_token_access
         self.transformer_blocks = nn.ModuleList(
-            LoopCoTTransformerBlock(block) for block in self.transformer_blocks
+            LoopCoTTransformerBlock(block, global_token_count) for block in self.transformer_blocks
         )
 
     def _run_blocks(self, hidden, start, stop, condition, temb, mask, action_group_ids):
         self_mask = build_group_attention_mask(
             action_group_ids, self.global_token_count, hidden.device, hidden.dtype,
-            self.future_token_access,
         )
         position = build_group_position(
             action_group_ids, self.global_token_count, self.inner_dim, self.group_pe_scale,
         ).to(hidden.dtype)
+        return self._apply_blocks(hidden, start, stop, condition, temb, mask, self_mask, position)
+
+    def _apply_blocks(self, hidden, start, stop, condition, temb, mask, self_mask, position, history=None):
         for index in range(start, stop):
             is_self = self._uses_self_attention(index)
             inputs = (
                 hidden, self_mask if is_self else None,
                 None if is_self else condition, None if is_self else mask,
-                temb, position if is_self else None,
+                temb, position if is_self else None, history if is_self else None,
             )
             block = self.transformer_blocks[index]
             if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
