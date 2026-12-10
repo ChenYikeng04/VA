@@ -60,9 +60,9 @@ datasets:
     include_state: false
 trainer:
   epochs: 100
-  max_train_steps: 100000
+  max_train_steps: 80000
   num_warmup_steps: 5000
-  save_interval: 100000
+  save_interval: 80000
   eval_interval: 999999
   learning_rate:
     base: 1.0e-04

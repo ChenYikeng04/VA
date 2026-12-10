@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+import torch
 from omegaconf import OmegaConf
 from PIL import Image
 
@@ -18,6 +19,26 @@ from hivebench.dataloader.gr00t_lerobot.embodiment_tags import EmbodimentTag
 
 def collate_fn(batch):
     return batch
+
+
+def collate_processed_images(batch, *, processor):
+    num_views = len(batch[0]["image"])
+    pixels = torch.empty((len(batch), num_views, 3, 224, 224), dtype=torch.float32)
+    samples_per_chunk = 2
+    for start in range(0, len(batch), samples_per_chunk):
+        samples = batch[start:start + samples_per_chunk]
+        images = [image for sample in samples for image in sample["image"]]
+        values = processor(images=images, return_tensors="pt")["pixel_values"]
+        pixels[start:start + len(samples)].copy_(values.unflatten(0, (len(samples), num_views)))
+
+    result = {
+        "pixel_values": pixels,
+        "lang": [sample["lang"] for sample in batch],
+        "action": torch.from_numpy(np.stack([sample["action"] for sample in batch])),
+    }
+    if "state" in batch[0]:
+        result["state"] = torch.from_numpy(np.stack([sample["state"] for sample in batch]))
+    return result
 
 
 class FutureVisionLeRobotSingleDataset(LeRobotSingleDataset):

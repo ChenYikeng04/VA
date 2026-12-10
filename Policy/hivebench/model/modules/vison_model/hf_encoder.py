@@ -94,8 +94,17 @@ class HFViTBackbone(nn.Module):
         return h[:, 1:, :]                # strip CLS → [B, N, D]
 
     def prepare_dino_input(self, img_list) -> torch.Tensor:
+        if isinstance(img_list, torch.Tensor):
+            return img_list.flatten(0, 1)
         device = next(self.parameters()).device
         return _hf_prepare(img_list, self.processor, device)
+
+    def training_image_processor(self, use_fast):
+        if use_fast:
+            from transformers import BitImageProcessorFast
+
+            return BitImageProcessorFast.from_dict(self.processor.to_dict())
+        return self.processor
 
     def get_layerwise_metadata(self):
         if not self.model.config.model_type.startswith("dinov2"):

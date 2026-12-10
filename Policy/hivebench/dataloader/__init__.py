@@ -1,5 +1,6 @@
 import json
 import os
+from functools import partial
 from accelerate.logging import get_logger
 import numpy as np
 from torch.utils.data import DataLoader
@@ -56,10 +57,10 @@ def save_dataset_statistics(dataset_statistics, run_dir):
 #         vlm_train_dataloader = vlm_data_module["train_dataloader"]
         
 #         return vlm_train_dataloader
-def build_dataloader(cfg, dataset_py="lerobot_datasets"):
+def build_dataloader(cfg, dataset_py="lerobot_datasets", image_processor=None):
     'Build dataloader function.'
     if dataset_py == "lerobot_datasets":
-        from .lerobot_datasets import get_vla_dataset, collate_fn
+        from .lerobot_datasets import collate_fn, collate_processed_images, get_vla_dataset
         
         
         vla_dataset_cfg = cfg.datasets.vla_data
@@ -79,15 +80,15 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets"):
                     print(f"Warning: Failed to save stats: {e}")
         
         
-        from torch.utils.data import DataLoader
-        vla_dataloader = DataLoader(
+        preprocess_images = image_processor is not None
+        return DataLoader(
             vla_dataset,
             batch_size=vla_dataset_cfg.per_device_batch_size,
             shuffle=True,
-            num_workers=4,
+            num_workers=vla_dataset_cfg.get("num_workers", 4),
             drop_last=True,
-            collate_fn=collate_fn
+            pin_memory=preprocess_images,
+            collate_fn=partial(collate_processed_images, processor=image_processor) if preprocess_images else collate_fn,
         )
-        return vla_dataloader
     else:
         raise ValueError(f"Unknown dataset_py: {dataset_py}")

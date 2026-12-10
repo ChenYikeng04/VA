@@ -1,13 +1,13 @@
-import numpy as np
 import torch
 import torch.nn as nn
 from typing import Dict, List
-from PIL import Image
 
 from transformers import CLIPTextModel, CLIPTokenizer
 
 from hivebench.model.framework.base_framework import baseframework
-from hivebench.model.framework.share_tools import resolve_action_train_dtype
+from hivebench.model.framework.share_tools import (
+    prepare_vision_images, resolve_action_train_dtype, unpack_vision_batch, vision_batch_field,
+)
 from hivebench.model.modules.action_model.GR00T_ActionHeader import FlowmatchingActionHead, get_action_model
 from hivebench.model.tools import FRAMEWORK_REGISTRY
 
@@ -50,18 +50,11 @@ class VisionCLIPGR00T(baseframework):
         self.past_action_window_size = self.config.framework.action_model.past_action_window_size
         self.chunk_len = self.past_action_window_size + 1 + self.future_action_window_size
 
-    def _extract_patch_tokens(self, image_tensors: torch.Tensor) -> torch.Tensor:
-        return self.vision_encoder(image_tensors)
-
-    def _encode_images(self, batch_images: List[List[Image.Image]]) -> torch.Tensor:
-        B = len(batch_images)
-        num_view = len(batch_images[0])
+    def _encode_images(self, batch_images) -> torch.Tensor:
         image_tensors = self.vision_encoder.prepare_dino_input(batch_images)
-        patch_tokens = self._extract_patch_tokens(image_tensors)
-        _, num_patches, _ = patch_tokens.shape
-        patch_tokens = patch_tokens.reshape(B, num_view, num_patches, self.vision_dim)
-        image_hidden = patch_tokens.reshape(B, num_view * num_patches, self.vision_dim)
-        return image_hidden
+        patch_tokens = self.vision_encoder(image_tensors)
+        patches_per_sample = len(batch_images[0]) * patch_tokens.shape[1]
+        return patch_tokens.reshape(len(batch_images), patches_per_sample, self.vision_dim)
 
     def _encode_text(self, instructions: List[str], device: torch.device, dtype: torch.dtype) -> torch.Tensor:
         text_inputs = self.text_tokenizer(
@@ -76,39 +69,20 @@ class VisionCLIPGR00T(baseframework):
         text_hidden = text_hidden.to(dtype=dtype)
         return text_hidden
 
-    def _build_last_hidden(self, batch_images: List[List[Image.Image]], instructions: List[str]) -> torch.Tensor:
+    def _build_last_hidden(self, batch_images, instructions: List[str]) -> torch.Tensor:
         image_hidden = self._encode_images(batch_images)
         text_hidden = self._encode_text(instructions, image_hidden.device, image_hidden.dtype)
         last_hidden = torch.cat([image_hidden, text_hidden], dim=1)
         return last_hidden
 
-    def _prepare_predict_images(self, batch_images: List[List[Image.Image]]) -> List[List[Image.Image]]:
-        processed_batch_images = []
-        for images in batch_images:
-            processed_images = []
-            for img in images:
-                if isinstance(img, np.ndarray):
-                    if img.dtype != np.uint8:
-                        if img.max() <= 1.0:
-                            img = (img * 255).astype(np.uint8)
-                        else:
-                            img = img.astype(np.uint8)
-                    processed_images.append(Image.fromarray(img))
-                else:
-                    processed_images.append(img)
-            processed_batch_images.append(processed_images)
-        return processed_batch_images
-
-    def forward(self, examples: List[dict] = None, **kwargs) -> Dict:
-        batch_images = [example["image"] for example in examples]
-        instructions = [example["lang"] for example in examples]
-        actions = [example["action"] for example in examples]
-        state = [example["state"] for example in examples] if "state" in examples[0] else None
-
+    def forward(self, examples=None, **kwargs) -> Dict:
+        batch_images, instructions, batch = unpack_vision_batch(examples)
         last_hidden = self._build_last_hidden(batch_images, instructions)
 
         with torch.autocast("cuda", dtype=self._action_train_dtype):
-            actions = torch.tensor(np.array(actions), device=last_hidden.device, dtype=last_hidden.dtype)
+            actions = torch.as_tensor(
+                vision_batch_field(batch, "action"), device=last_hidden.device, dtype=last_hidden.dtype,
+            )
             actions_target = actions[:, -(self.future_action_window_size + 1) :, :]
 
             repeated_diffusion_steps = getattr(self.config.framework.action_model, "repeated_diffusion_steps", 4)
@@ -116,8 +90,9 @@ class VisionCLIPGR00T(baseframework):
             last_hidden_repeated = last_hidden.repeat(repeated_diffusion_steps, 1, 1)
 
             state_repeated = None
+            state = vision_batch_field(batch, "state")
             if state is not None:
-                state = torch.tensor(np.array(state), device=last_hidden.device, dtype=last_hidden.dtype)
+                state = torch.as_tensor(state, device=last_hidden.device, dtype=last_hidden.dtype)
                 state_repeated = state.repeat(repeated_diffusion_steps, 1, 1)
 
             action_loss = self.action_model(last_hidden_repeated, actions_target_repeated, state_repeated)
@@ -125,17 +100,12 @@ class VisionCLIPGR00T(baseframework):
         return {"action_loss": action_loss}
 
     @torch.inference_mode()
-    def predict_action(self, examples: List[dict], **kwargs) -> Dict:
-        if type(examples) is not list:
-            examples = [examples]
-
-        batch_images = [example["image"] for example in examples]
-        instructions = [example["lang"] for example in examples]
-        state = [example["state"] for example in examples] if "state" in examples[0] else None
-
-        batch_images = self._prepare_predict_images(batch_images)
-        last_hidden = self._build_last_hidden(batch_images, instructions)
-        state = torch.from_numpy(np.array(state)).to(last_hidden.device, dtype=last_hidden.dtype) if state is not None else None
+    def predict_action(self, examples, **kwargs) -> Dict:
+        batch_images, instructions, batch = unpack_vision_batch(examples)
+        last_hidden = self._build_last_hidden(prepare_vision_images(batch_images), instructions)
+        state = vision_batch_field(batch, "state")
+        if state is not None:
+            state = torch.as_tensor(state, device=last_hidden.device, dtype=last_hidden.dtype)
 
         with torch.autocast("cuda", dtype=torch.float32):
             pred_actions = self.action_model.predict_action(last_hidden, state)

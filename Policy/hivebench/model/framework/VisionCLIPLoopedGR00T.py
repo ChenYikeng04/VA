@@ -1,14 +1,14 @@
 """Vision + CLIP policy with a looped GR00T action expert."""
 
-import numpy as np
 import torch
-from PIL import Image
 from torch import nn
 from transformers import CLIPTextModel, CLIPTokenizer
 
 from hivebench.model.framework.base_framework import baseframework
 from hivebench.model.framework.VisionGR00T import _build_vision_encoder
-from hivebench.model.framework.share_tools import resolve_action_train_dtype
+from hivebench.model.framework.share_tools import (
+    prepare_vision_images, resolve_action_train_dtype, unpack_vision_batch, vision_batch_field,
+)
 from hivebench.model.modules.action_model.LoopedGR00T_ActionHeader import LoopedFlowmatchingActionHead
 from hivebench.model.tools import FRAMEWORK_REGISTRY
 
@@ -46,26 +46,16 @@ class VisionCLIPLoopedGR00T(baseframework):
             self.condition_view_embedding = nn.Embedding(config.framework.get("num_views", 3), self.vision_dim)
             nn.init.normal_(self.condition_view_embedding.weight, std=0.02)
 
-    def _encode_condition(self, examples):
-        images = []
-        for example in examples:
-            views = []
-            for image in example["image"]:
-                if isinstance(image, np.ndarray):
-                    if image.dtype != np.uint8:
-                        image = (image * 255 if image.max() <= 1 else image).astype(np.uint8)
-                    image = Image.fromarray(image)
-                views.append(image)
-            images.append(views)
-        pixels = self.vision_encoder.prepare_dino_input(images)
+    def _encode_condition(self, images, instructions, state):
+        pixels = self.vision_encoder.prepare_dino_input(prepare_vision_images(images))
         image_hidden = self.vision_encoder(pixels)
         view_embedding = self.condition_view_embedding
         if view_embedding is not None:
             patches = image_hidden.unflatten(0, (len(images), view_embedding.num_embeddings))
             image_hidden = patches + view_embedding.weight[None, :, None].to(patches.dtype)
-        image_hidden = image_hidden.reshape(len(examples), -1, self.vision_dim)
+        image_hidden = image_hidden.reshape(len(images), -1, self.vision_dim)
         text_inputs = self.text_tokenizer(
-            [example["lang"] for example in examples], padding=True, truncation=True, return_tensors="pt",
+            instructions, padding=True, truncation=True, return_tensors="pt",
         )
         text_inputs = {key: value.to(image_hidden.device) for key, value in text_inputs.items()}
         text_hidden = self.text_projector(self.text_encoder(**text_inputs).last_hidden_state)
@@ -75,20 +65,18 @@ class VisionCLIPLoopedGR00T(baseframework):
             text_inputs["attention_mask"].bool(),
         ), dim=1)
         mask = torch.zeros_like(valid, dtype=condition.dtype).masked_fill(~valid, float("-inf"))
-        state = None
-        if "state" in examples[0]:
-            state = torch.as_tensor(
-                np.asarray([example["state"] for example in examples]), device=condition.device, dtype=condition.dtype,
-            )
+        if state is not None:
+            state = torch.as_tensor(state, device=condition.device, dtype=condition.dtype)
             if state.ndim == 2:
                 state = state[:, None]
         return condition, state, mask[:, None, None]
 
     def forward(self, examples=None, **kwargs):
-        condition, state, mask = self._encode_condition(examples)
+        images, instructions, batch = unpack_vision_batch(examples)
+        condition, state, mask = self._encode_condition(images, instructions, vision_batch_field(batch, "state"))
         with torch.autocast(condition.device.type, dtype=self._action_train_dtype):
             actions = torch.as_tensor(
-                np.asarray([example["action"] for example in examples]), device=condition.device, dtype=condition.dtype,
+                vision_batch_field(batch, "action"), device=condition.device, dtype=condition.dtype,
             )[:, -(self.future_action_window_size + 1):]
             repeats = self.config.framework.action_model.get("repeated_diffusion_steps", 4)
             loss = self.action_model(
@@ -100,9 +88,8 @@ class VisionCLIPLoopedGR00T(baseframework):
 
     @torch.inference_mode()
     def predict_action(self, examples, **kwargs):
-        if not isinstance(examples, list):
-            examples = [examples]
-        condition, state, mask = self._encode_condition(examples)
+        images, instructions, batch = unpack_vision_batch(examples)
+        condition, state, mask = self._encode_condition(images, instructions, vision_batch_field(batch, "state"))
         with torch.autocast(condition.device.type, dtype=torch.float32):
             actions = self.action_model.predict_action(
                 condition, state, encoder_attention_mask=mask, num_loops=kwargs.get("num_loops"),

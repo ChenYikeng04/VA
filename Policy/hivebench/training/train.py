@@ -36,6 +36,7 @@ from transformers import AutoProcessor, get_scheduler
 # Local Modules
 from hivebench.training.trainer_utils.trainer_tools import normalize_dotlist_args
 from hivebench.model.framework import build_framework
+from hivebench.model.framework.share_tools import vision_batch_field
 from hivebench.training.trainer_utils.trainer_tools import TrainerUtils
 from hivebench.training.trainer_utils.trainer_tools import build_param_lr_groups
 from hivebench.training.trainer_utils.config_tracker import wrap_config, AccessTrackedConfig
@@ -92,11 +93,24 @@ def build_model(cfg) -> torch.nn.Module:
 from hivebench.dataloader import build_dataloader
 
 
-def prepare_data(cfg, accelerator, output_dir) -> Tuple[DataLoader, DataLoader]:
+def prepare_data(cfg, accelerator, model) -> DataLoader:
     """prepare training data"""
-    # VLA data loader
-    logger.info(f"Creating VLA Dataset with Mixture `{cfg.datasets.vla_data.data_mix}`")
-    vla_train_dataloader = build_dataloader(cfg=cfg, dataset_py=cfg.datasets.vla_data.dataset_py)
+    data_cfg = cfg.datasets.vla_data
+    mode = data_cfg.get("image_preprocess", "legacy")
+    logger.info(f"Creating VLA Dataset with Mixture `{data_cfg.data_mix}` and image_preprocess={mode}")
+    image_processor = None
+    if mode != "legacy":
+        use_fast = {"worker_slow": False, "worker_fast": True}[mode]
+        supported_frameworks = {"VisionCLIPGR00T", "VisionCLIPLoopedGR00T", "VisionCLIPLoopCoTActionOnlyGR00T"}
+        if (
+            cfg.framework.name not in supported_frameworks
+            or cfg.framework.get("vision_model", "").lower() not in {"dinov2", "dinov2_base", "facebook/dinov2-base"}
+        ):
+            raise ValueError("Worker image preprocessing requires a supported CLIPGR00T framework with DINOv2-base.")
+        image_processor = model.vision_encoder.training_image_processor(use_fast)
+        accelerator.dataloader_config.non_blocking = True
+
+    vla_train_dataloader = build_dataloader(cfg, data_cfg.dataset_py, image_processor=image_processor)
 
     accelerator.dataloader_config.dispatch_batches = False
     dist.barrier()
@@ -175,6 +189,11 @@ class VLATrainer(TrainerUtils):
             self.optimizer,
             self.vla_train_dataloader,
         )
+
+        if self.config.datasets.vla_data.get("image_preprocess", "legacy") == "worker_fast":
+            vision = self.accelerator.unwrap_model(self.model).vision_encoder.model
+            if vision.embeddings.patch_embeddings.projection.weight.dtype != torch.bfloat16:
+                raise ValueError("worker_fast requires BF16 DINOv2 patch projection weights. Use worker_slow for FP32.")
 
 
     def _adjust_lr_scheduler_for_resume(self):
@@ -488,33 +507,20 @@ class VLATrainer(TrainerUtils):
 
         # execute evaluation step
 
-    def eval_action_model(self, step_metrics: dict = None) -> float:
-        """
-        Evaluate the model on the given dataset using the specified metric function.
-
-        :param eval_dataset: List of evaluation samples, each containing 'image', 'instruction', and 'action'.
-        :param metric_fn: Function to compute the distance between predicted and ground truth actions.
-        :return: Average metric score across the evaluation dataset.
-        """
-
+    def eval_action_model(self, step_metrics: dict) -> dict:
+        """Add the action prediction error for the next training batch."""
         examples = self._get_next_batch()
-        score = 0.0
-        num_samples = len(examples)
-        actions = [example["action"] for example in examples]  # label
-        # Predict actions using the model
         output_dict = self.model.predict_action(
             examples=examples, use_ddim=True, num_ddim_steps=20
         )
 
         if self.accelerator.is_main_process:
             normalized_actions = output_dict["normalized_actions"]  # B, T, D
-            actions = np.array(actions)  # convert actions to numpy.ndarray
-            # B, Chunk, dim = actions.shape
-            num_pots = np.prod(actions.shape)
-            # Compute the metric score
+            actions = vision_batch_field(examples, "action")
+            if isinstance(actions, torch.Tensor):
+                actions = actions.cpu().numpy()
             score = TrainerUtils.euclidean_distance(normalized_actions, actions)
-            average_score = score / num_pots
-            step_metrics["mse_score"] = average_score
+            step_metrics["mse_score"] = score / np.prod(actions.shape)
 
         del examples
         dist.barrier()  # ensure all processes are synchronized
@@ -594,11 +600,11 @@ def main(cfg) -> None:
     logger.info(" Configuration wrapped for access tracking")
 
     # create output directory and save config
-    output_dir = setup_directories(cfg=cfg)
+    setup_directories(cfg=cfg)
     # build model
     vla = build_framework(cfg)
     # prepare data
-    vla_train_dataloader = prepare_data(cfg=cfg, accelerator=accelerator, output_dir=output_dir)
+    vla_train_dataloader = prepare_data(cfg=cfg, accelerator=accelerator, model=vla)
 
     # set optimizer and scheduler
     optimizer, lr_scheduler = setup_optimizer_and_scheduler(model=vla, cfg=cfg)

@@ -99,6 +99,39 @@ def resolve_action_train_dtype(action_config):
     return {"legacy": torch.float32, "bf16": torch.bfloat16}[mode]
 
 
+def unpack_vision_batch(examples):
+    if isinstance(examples, dict):
+        if "pixel_values" in examples:
+            return examples["pixel_values"], examples["lang"], examples
+        examples = [examples]
+    return [example["image"] for example in examples], [example["lang"] for example in examples], examples
+
+
+def vision_batch_field(examples, key):
+    if isinstance(examples, dict):
+        return examples.get(key)
+    if key in examples[0]:
+        return np.asarray([example[key] for example in examples])
+    return None
+
+
+def prepare_vision_images(images):
+    if isinstance(images, torch.Tensor):
+        return images
+
+    batch = []
+    for sample in images:
+        views = []
+        for image in sample:
+            if isinstance(image, np.ndarray):
+                if image.dtype != np.uint8:
+                    image = (image * 255 if image.max() <= 1 else image).astype(np.uint8)
+                image = Image.fromarray(image)
+            views.append(image)
+        batch.append(views)
+    return batch
+
+
 def _to_omegaconf(x: Any):
     """
     Convert diverse input types into an OmegaConf object.

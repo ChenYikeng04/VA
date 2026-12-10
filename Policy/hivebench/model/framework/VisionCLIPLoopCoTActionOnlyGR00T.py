@@ -1,14 +1,14 @@
 """Vision + CLIP conditioning for Loop-CoT with action-only supervision."""
 
-import numpy as np
 import torch
-from PIL import Image
 from torch import nn
 from transformers import CLIPTextModel, CLIPTokenizer
 
 from hivebench.model.framework.base_framework import baseframework
 from hivebench.model.framework.VisionGR00T import _build_vision_encoder
-from hivebench.model.framework.share_tools import resolve_action_train_dtype
+from hivebench.model.framework.share_tools import (
+    prepare_vision_images, resolve_action_train_dtype, unpack_vision_batch, vision_batch_field,
+)
 from hivebench.model.modules.action_model.LoopCoTActionOnlyGR00T_ActionHeader import (
     LoopCoTActionOnlyFlowmatchingActionHead,
 )
@@ -40,24 +40,14 @@ class VisionCLIPLoopCoTActionOnlyGR00T(baseframework):
         self.past_action_window_size = action_config.past_action_window_size
         self.chunk_len = action_config.action_horizon
 
-    def _encode_condition(self, examples):
-        images = []
-        for example in examples:
-            views = []
-            for image in example["image"]:
-                if isinstance(image, np.ndarray):
-                    if image.dtype != np.uint8:
-                        image = (image * 255 if image.max() <= 1 else image).astype(np.uint8)
-                    image = Image.fromarray(image)
-                views.append(image)
-            images.append(views)
-        pixels = self.vision_encoder.prepare_dino_input(images)
+    def _encode_condition(self, images, instructions):
+        pixels = self.vision_encoder.prepare_dino_input(prepare_vision_images(images))
         patches = self.vision_encoder(pixels).reshape(len(images), len(images[0]), -1, self.vision_dim)
         image_hidden = (
             patches + self.condition_view_embedding.weight[None, :, None].to(patches.dtype)
         ).flatten(1, 2)
         text_inputs = self.text_tokenizer(
-            [example["lang"] for example in examples], padding=True, truncation=True, return_tensors="pt",
+            instructions, padding=True, truncation=True, return_tensors="pt",
         ).to(image_hidden.device)
         text_hidden = self.text_projector(self.text_encoder(**text_inputs).last_hidden_state)
         condition = torch.cat((image_hidden, text_hidden.to(image_hidden.dtype)), dim=1)
@@ -69,10 +59,11 @@ class VisionCLIPLoopCoTActionOnlyGR00T(baseframework):
         return condition, mask[:, None, None]
 
     def forward(self, examples=None, **kwargs):
-        condition, mask = self._encode_condition(examples)
+        images, instructions, batch = unpack_vision_batch(examples)
+        condition, mask = self._encode_condition(images, instructions)
         with torch.autocast(condition.device.type, dtype=self._action_train_dtype):
             actions = torch.as_tensor(
-                np.asarray([example["action"] for example in examples]), device=condition.device, dtype=condition.dtype,
+                vision_batch_field(batch, "action"), device=condition.device, dtype=condition.dtype,
             )[:, -self.chunk_len:]
             repeats = self.config.framework.action_model.repeated_diffusion_steps
             return self.action_model(
@@ -81,9 +72,8 @@ class VisionCLIPLoopCoTActionOnlyGR00T(baseframework):
 
     @torch.inference_mode()
     def predict_action(self, examples, num_loops=None, **kwargs):
-        if not isinstance(examples, list):
-            examples = [examples]
-        condition, mask = self._encode_condition(examples)
+        images, instructions, _ = unpack_vision_batch(examples)
+        condition, mask = self._encode_condition(images, instructions)
         with torch.autocast(condition.device.type, dtype=torch.float32):
             actions = self.action_model.predict_action(condition, mask, num_loops=num_loops)
         return {"normalized_actions": actions.cpu().float().numpy()}

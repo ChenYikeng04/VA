@@ -11,7 +11,7 @@ export CUDA_VISIBLE_DEVICES=4,5,6,7
 config_yaml=./Bench/Robotwin/train_files/vision_clip_loop_cot_action_only_robotwin.yaml
 vision_model=dinov2
 dit_type=DiT-S
-loop_split="[2,4,2]"
+loop_split="[4,4,2]"
 per_device_batch_size=32
 
 loop_split=${loop_split//[[:space:]]/}
@@ -31,6 +31,10 @@ train_compute_dtype=bf16
 if [[ "${train_compute_dtype}" == bf16 ]]; then
   run_id+="_action_bf16"
 fi
+image_preprocess=${IMAGE_PREPROCESS:-legacy}
+if [[ "${image_preprocess}" != legacy ]]; then
+  run_id+="_${image_preprocess}"
+fi
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"
 cp "${script_path}" "${output_dir}/"
@@ -40,6 +44,7 @@ accelerate launch \
   --main_process_port 29503 \
   Policy/hivebench/training/train.py \
   --config_yaml "${config_yaml}" \
+  --datasets.vla_data.image_preprocess "${image_preprocess}" \
   --framework.action_model.train_compute_dtype "${train_compute_dtype}" \
   --framework.vision_model "${vision_model}" \
   --framework.action_model.action_model_type "${dit_type}" \
