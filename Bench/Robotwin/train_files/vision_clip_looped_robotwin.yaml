@@ -12,7 +12,7 @@ framework:
   clip_model: openai/clip-vit-base-patch32
   action_model:
     action_model_type: DiT-B
-    loop_split: [4, 4, 2]
+    loop_split: [4, 6, 2]
     num_loops: 4
     deep_supervision: true
     # Core self/cross: gated = gate/gate; xsa_self_gated_cross = XSA/gate;
@@ -39,7 +39,7 @@ framework:
       final_dropout: true
       interleave_self_attention: true
       norm_type: ada_norm
-      num_layers: 10 # initial：16
+      num_layers: 12 # initial：16
       positional_embeddings: null
 datasets:
   vla_data:

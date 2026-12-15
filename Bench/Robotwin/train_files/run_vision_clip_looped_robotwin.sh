@@ -29,20 +29,20 @@ fi
 if [[ -n "${trajectory_subset_seed}" ]]; then
   data_override_args+=(--datasets.vla_data.trajectory_subset_seed "${trajectory_subset_seed}")
 fi
-run_id="dinov2_looped_4-4-2_${DIT_TYPE}_80k"
+run_id="dinov2_looped_4-6-2_${DIT_TYPE}_80k"
 use_condition_view_embedding=true
 if [[ "${use_condition_view_embedding}" == true ]]; then
   run_id+="_view_embedding"
 fi
-export CUDA_VISIBLE_DEVICES=0,1,2,3
+export CUDA_VISIBLE_DEVICES=4,5,6,7
 train_compute_dtype=bf16
 if [[ "${train_compute_dtype}" == bf16 ]]; then
   run_id+="_action_bf16"
 fi
-image_preprocess=${IMAGE_PREPROCESS:-legacy}
-if [[ "${image_preprocess}" != legacy ]]; then
-  run_id+="_${image_preprocess}"
-fi
+image_preprocess=worker_fast
+# if [[ "${image_preprocess}" != legacy ]]; then
+#   run_id+="_${image_preprocess}"
+# fi
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"
 cp "$0" "${output_dir}/"

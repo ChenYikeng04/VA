@@ -6,10 +6,56 @@ from torch import nn
 from torch.distributions import Beta
 
 from .GR00T_ActionHeader import ActionEncoder, DiTConfig, MLP
-from .LoopCoTGR00T_ActionHeader import LoopCoTDiT
+from .LoopCoTGR00T_ActionHeader import LoopCoTAttnProcessor, LoopCoTDiT
+
+
+class HistoryAttnProcessor(nn.Module):
+    """Normalize active and history keys separately, then gate history per head."""
+
+    def __init__(self, heads):
+        super().__init__()
+        self.history_alpha = nn.Parameter(torch.zeros(heads))
+        self.first_round = LoopCoTAttnProcessor()
+
+    # Diffusers filters attention kwargs using the __call__ signature.
+    def __call__(self, attn, hidden_states, group_position=None, history_slice=None, **kwargs):
+        if history_slice is None:
+            return self.first_round(attn, hidden_states, **kwargs)
+        return super().__call__(attn, hidden_states, group_position, history_slice)
+
+    def forward(self, attn, hidden, group_position, history_slice):
+        # The block packs [future, history, actions]. Only actions query history.
+        s, e = history_slice.start, history_slice.stop
+        history, actions = hidden[:, s:e], hidden[:, e:]
+        active = torch.cat((hidden[:, :s], actions), dim=1)
+        position = group_position.to(hidden.dtype)
+
+        def project(layer, extra):
+            packed = layer(torch.cat((active, extra), dim=1))
+            heads = packed.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
+            return heads.split((active.shape[1], extra.shape[1]), dim=2)
+
+        # Only the history query and key carry group positions.
+        q, q_hist = project(attn.to_q, actions + position[:, e:])
+        k, k_hist = project(attn.to_k, history + position[:, s:e])
+        v, v_hist = project(attn.to_v, history)
+        main = F.scaled_dot_product_attention(q, k, v)
+        past = F.scaled_dot_product_attention(q_hist, k_hist, v_hist)
+        gate = self.history_alpha.float().tanh().to(main.dtype).view(1, -1, 1, 1)
+        output = torch.cat((main[:, :, :s], main[:, :, s:] + gate * past), dim=2)
+        return attn.to_out[1](attn.to_out[0](output.transpose(1, 2).flatten(2)))
 
 
 class LoopCoTActionOnlyDiT(LoopCoTDiT):
+    def __init__(self, *args, history_attention=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.history_attention = history_attention
+        if history_attention:
+            for i in range(self.pre, self.pre + self.core):
+                if self._uses_self_attention(i):
+                    attn = self.transformer_blocks[i].attn1
+                    attn.set_processor(HistoryAttnProcessor(attn.heads))
+
     def _build_group_position(self, action_group_ids):
         channels = torch.arange(0, self.inner_dim, 2, device=action_group_ids.device, dtype=torch.float32)
         frequencies = 16.0 ** (-channels / self.inner_dim)
@@ -20,15 +66,14 @@ class LoopCoTActionOnlyDiT(LoopCoTDiT):
         return F.pad(position, (0, 0, self.global_token_count, 0))[None]
 
     def _run_blocks(self, hidden, start, stop, condition, temb, mask, action_group_ids, history=None):
-        self_mask = position = None
-        if history is not None:
-            # Only the core calls with more than one action group need group positions.
+        position = self._build_group_position(action_group_ids) if history is not None else None
+        self_mask = None
+        if history is not None and not self.history_attention:
             future_count = self.global_token_count
             query_length = hidden.shape[1]
             history_length = history.shape[1]
             self_mask = hidden.new_zeros((1, 1, query_length, query_length + history_length))
             self_mask[..., :future_count, future_count:future_count + history_length] = -torch.inf
-            position = self._build_group_position(action_group_ids)
         return self._apply_blocks(hidden, start, stop, condition, temb, mask, self_mask, position, history)
 
     def forward(
@@ -62,7 +107,7 @@ class LoopCoTActionOnlyDiT(LoopCoTDiT):
 
 
 class LoopCoTActionOnlyFlowmatchingActionHead(nn.Module):
-    def __init__(self, full_config):
+    def __init__(self, full_config, *, history_attention=False):
         super().__init__()
         config = full_config.framework.action_model
         self.config = config
@@ -73,7 +118,7 @@ class LoopCoTActionOnlyFlowmatchingActionHead(nn.Module):
         self.num_inference_timesteps = config.num_inference_timesteps
         self.deep_supervision = config.deep_supervision
         self.model = LoopCoTActionOnlyDiT(
-            global_token_count=config.num_target_vision_tokens,
+            global_token_count=config.num_target_vision_tokens, history_attention=history_attention,
             action_horizon=self.action_horizon, group_pe_scale=config.group_pe_scale,
             loop_split=tuple(config.loop_split), num_loops=config.num_loops,
             attention_modulation=config.attention_modulation, **diffusion_cfg,

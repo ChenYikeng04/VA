@@ -3,7 +3,7 @@
 # Run from the HIVE-Bench root. An optional first argument overrides YAML trajectory count.
 Framework_name=VisionCLIPGR00T
 freeze_module_list='text_encoder,vision_encoder'
-DIT_TYPE=DiT-L
+DIT_TYPE=DiT-B
 VISION_MODEL=${VISION_MODEL:-}
 vision_model_args=()
 if [[ -n "${VISION_MODEL}" ]]; then
@@ -23,16 +23,16 @@ fi
 if [[ -n "${trajectory_subset_seed}" ]]; then
   data_override_args+=(--datasets.vla_data.trajectory_subset_seed "${trajectory_subset_seed}")
 fi
-run_id="dinov2_gr00t_layer12_${DIT_TYPE}_80k"
+run_id="dinov2_gr00t_layer16_${DIT_TYPE}_80k"
 export CUDA_VISIBLE_DEVICES=4,5,6,7
 train_compute_dtype=bf16 # legacy or bf16
 if [[ "${train_compute_dtype}" == bf16 ]]; then
   run_id+="_action_bf16"
 fi
-image_preprocess=${IMAGE_PREPROCESS:-legacy}
-if [[ "${image_preprocess}" != legacy ]]; then
-  run_id+="_${image_preprocess}"
-fi
+image_preprocess=worker_fast
+# if [[ "${image_preprocess}" != legacy ]]; then
+#   run_id+="_${image_preprocess}"
+# fi
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"
 cp "$0" "${output_dir}/"

@@ -20,7 +20,8 @@ class VisionCLIPLoopCoTActionOnlyGR00T(baseframework):
     def __init__(self, config):
         super().__init__()
         self.config = config
-        self._action_train_dtype = resolve_action_train_dtype(config.framework.action_model)
+        action_config = config.framework.action_model
+        self._action_train_dtype = resolve_action_train_dtype(action_config)
         encoder_name = config.framework.vision_model
         if encoder_name == "facebook/dinov3-vitb16-pretrain-lvd1689m":
             encoder_name = "dinov3"
@@ -32,10 +33,11 @@ class VisionCLIPLoopCoTActionOnlyGR00T(baseframework):
         self.text_projector = nn.Identity() if text_dim == self.vision_dim else nn.Linear(text_dim, self.vision_dim)
         self.condition_view_embedding = nn.Embedding(config.framework.num_views, self.vision_dim)
         nn.init.normal_(self.condition_view_embedding.weight, std=0.02)
-        action_config = config.framework.action_model
         action_config.hidden_size = self.vision_dim
         action_config.diffusion_model_cfg.cross_attention_dim = self.vision_dim
-        self.action_model = LoopCoTActionOnlyFlowmatchingActionHead(config)
+        self.action_model = LoopCoTActionOnlyFlowmatchingActionHead(
+            config, history_attention=action_config.get("history_attention", False),
+        )
         self.future_action_window_size = action_config.future_action_window_size
         self.past_action_window_size = action_config.past_action_window_size
         self.chunk_len = action_config.action_horizon

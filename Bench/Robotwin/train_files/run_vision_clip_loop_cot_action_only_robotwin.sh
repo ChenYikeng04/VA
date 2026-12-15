@@ -1,6 +1,5 @@
 #!/bin/bash
 # First argument: trajectories per task.
-# Optional overrides: DIT_TYPE=DiT-S LOOP_SPLIT='[2,4,2]' PER_DEVICE_BATCH_SIZE=8.
 set -e
 script_path=$(realpath "${BASH_SOURCE[0]}")
 project_root=$(cd "$(dirname "${script_path}")/../../.." && pwd)
@@ -10,15 +9,20 @@ export CUDA_VISIBLE_DEVICES=4,5,6,7
 
 config_yaml=./Bench/Robotwin/train_files/vision_clip_loop_cot_action_only_robotwin.yaml
 vision_model=dinov2
-dit_type=DiT-S
-loop_split="[4,4,2]"
+dit_type=DiT-B
+loop_split="[2,4,2]"
 per_device_batch_size=32
+history_attention=true
 
 loop_split=${loop_split//[[:space:]]/}
 IFS=, read -r pre_layers core_layers coda_layers <<< "${loop_split:1:-1}"
 num_layers=$((pre_layers + core_layers + coda_layers))
-run_root_dir=./playground/Checkpoints/CLIPLoopCoTActionOnly/RoboTwin
-run_id="${vision_model//\//_}_LoopCoT_${pre_layers}-${core_layers}-${coda_layers}_${dit_type}"
+if [[ "${history_attention,,}" == true ]]; then
+  run_root_dir=./playground/Checkpoints/CLIPLoopCoTHistoryAttn/RoboTwin
+else
+  run_root_dir=./playground/Checkpoints/CLIPLoopCoTActionOnly/RoboTwin
+fi
+run_id="${vision_model//\//_}_LoopCoT_${pre_layers}-${core_layers}-${coda_layers}_${dit_type}_80k"
 override_args=()
 num_trajectories=${1:-${NUM_TRAJECTORIES:-}}
 if [[ -n "${num_trajectories}" ]]; then
@@ -31,10 +35,10 @@ train_compute_dtype=bf16
 if [[ "${train_compute_dtype}" == bf16 ]]; then
   run_id+="_action_bf16"
 fi
-image_preprocess=${IMAGE_PREPROCESS:-legacy}
-if [[ "${image_preprocess}" != legacy ]]; then
-  run_id+="_${image_preprocess}"
-fi
+image_preprocess=worker_fast
+# if [[ "${image_preprocess}" != legacy ]]; then
+#   run_id+="_${image_preprocess}"
+# fi
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"
 cp "${script_path}" "${output_dir}/"
@@ -48,6 +52,7 @@ accelerate launch \
   --framework.action_model.train_compute_dtype "${train_compute_dtype}" \
   --framework.vision_model "${vision_model}" \
   --framework.action_model.action_model_type "${dit_type}" \
+  --framework.action_model.history_attention "${history_attention}" \
   --framework.action_model.loop_split "${loop_split}" \
   --framework.action_model.diffusion_model_cfg.num_layers "${num_layers}" \
   --datasets.vla_data.per_device_batch_size "${per_device_batch_size}" \
