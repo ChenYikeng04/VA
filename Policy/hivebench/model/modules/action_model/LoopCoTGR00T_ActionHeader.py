@@ -86,17 +86,23 @@ class LoopCoTTransformerBlock(nn.Module):
         hidden = hidden_states
         history_slice = None
         if history is not None:
-            future_end = self.global_token_count
-            history_slice = slice(future_end, future_end + history.shape[1])
-            hidden = torch.cat((hidden_states[:, :future_end], history, hidden_states[:, future_end:]), dim=1)
+            s = self.global_token_count
+            history_slice = slice(s, s + history.shape[1])
+            raw_history = getattr(self.attn1.processor, "raw_history", False)
+            if not raw_history:
+                hidden = torch.cat((hidden[:, :s], history, hidden[:, s:]), dim=1)
         hidden = (
             self.norm1(hidden, temb) if self.norm_type == "ada_norm" else self.norm1(hidden)
         )
         if self.pos_embed is not None:
             hidden = self.pos_embed(hidden)
         if history is not None:
-            rms = torch.linalg.vector_norm(hidden.detach(), dim=-1, keepdim=True, dtype=torch.float32)
-            group_position = group_position * (rms * hidden.shape[-1] ** -0.5)
+            if raw_history:
+                # Preserve the magnitude of action updates by bypassing AdaLN.
+                hidden = torch.cat((hidden[:, :s], history.to(hidden.dtype), hidden[:, s:]), dim=1)
+            else:
+                rms = torch.linalg.vector_norm(hidden.detach(), dim=-1, keepdim=True, dtype=torch.float32)
+                group_position = group_position * (rms * hidden.shape[-1] ** -0.5)
         is_self = encoder_hidden_states is None
         output = self.attn1(
             hidden, encoder_hidden_states=encoder_hidden_states,
