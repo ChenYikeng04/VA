@@ -12,7 +12,9 @@ vision_model=dinov2
 dit_type=DiT-S
 loop_split="[4,6,2]"
 per_device_batch_size=32
-history_mode=${HISTORY_MODE:-delta}  # delta | state | joint
+history_mode=state  # delta | state | joint
+history_detach=true
+history_independent_qkv=true
 
 loop_split=${loop_split//[[:space:]]/}
 IFS=, read -r pre_layers core_layers coda_layers <<< "${loop_split:1:-1}"
@@ -25,6 +27,10 @@ case "$history_mode" in
          history_attention=false ;;
   *) echo "Unknown history_mode: $history_mode" >&2; exit 1 ;;
 esac
+if [[ ${history_detach} != false || ${history_independent_qkv} != false ]]; then
+  variant="${history_mode}_detach-${history_detach}_indqkv-${history_independent_qkv}"
+  run_root_dir=./playground/Checkpoints/CLIPLoopCoTHistoryAttnVariants/${variant}/RoboTwin
+fi
 run_id="${vision_model//\//_}_LoopCoT_${pre_layers}-${core_layers}-${coda_layers}_${dit_type}_80k"
 override_args=()
 num_trajectories=${1:-${NUM_TRAJECTORIES:-}}
@@ -57,6 +63,8 @@ accelerate launch \
   --framework.action_model.action_model_type "${dit_type}" \
   --framework.action_model.history_attention "${history_attention}" \
   --framework.action_model.history_mode "${history_mode}" \
+  --framework.action_model.history_detach "${history_detach}" \
+  --framework.action_model.history_independent_qkv "${history_independent_qkv}" \
   --framework.action_model.loop_split "${loop_split}" \
   --framework.action_model.diffusion_model_cfg.num_layers "${num_layers}" \
   --datasets.vla_data.per_device_batch_size "${per_device_batch_size}" \

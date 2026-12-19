@@ -1,5 +1,7 @@
 """Loop-CoT action prediction without future visual tokens or visual supervision."""
 
+from copy import deepcopy
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -16,13 +18,18 @@ def _rms(x):
 class HistoryAttnProcessor(nn.Module):
     """Normalize active and history keys separately, then gate history per head."""
 
-    def __init__(self, heads, delta_dim=None):
+    def __init__(self, attn, delta_dim=None, independent_qkv=False):
         super().__init__()
-        self.history_alpha = nn.Parameter(torch.zeros(heads))
+        self.history_alpha = nn.Parameter(torch.zeros(attn.heads))
         self.first_round = LoopCoTAttnProcessor()
         self.raw_history = delta_dim is not None
         if self.raw_history:
             self.delta_k_weight = nn.Parameter(torch.ones(delta_dim))
+        self.history_to_q = deepcopy(attn.to_q) if independent_qkv else None
+        self.history_to_k = deepcopy(attn.to_k) if independent_qkv else None
+        self.history_to_v = deepcopy(attn.to_v) if independent_qkv else None
+        if independent_qkv and self.raw_history:
+            self.history_to_v.bias = None  # A zero delta must contribute zero value.
 
     # Diffusers filters attention kwargs using the __call__ signature.
     def __call__(self, attn, hidden_states, group_position=None, history_slice=None, **kwargs):
@@ -39,7 +46,9 @@ class HistoryAttnProcessor(nn.Module):
         def split_heads(x):
             return x.unflatten(-1, (attn.heads, -1)).transpose(1, 2)
 
-        def project(layer, extra):
+        def project(layer, extra, history_layer):
+            if history_layer is not None:
+                return split_heads(layer(active)), split_heads(history_layer(extra))
             packed = layer(torch.cat((active, extra), dim=1))
             return split_heads(packed).split((active.shape[1], extra.shape[1]), dim=2)
 
@@ -48,15 +57,20 @@ class HistoryAttnProcessor(nn.Module):
             direction = F.rms_norm(history.float(), (history.shape[-1],), self.delta_k_weight.float(), eps=1e-6)
             pos_a = group_position[:, e:] * _rms(actions)
             pos_k = group_position[:, s:e] * _rms(direction)
-            q, q_hist = project(attn.to_q, actions + pos_a.to(actions.dtype))
-            k, k_hist = project(attn.to_k, (direction + pos_k).to(history.dtype))
+            query = actions + pos_a.to(actions.dtype)
+            key = (direction + pos_k).to(history.dtype)
+        else:
+            position = group_position.to(hidden.dtype)
+            query = actions + position[:, e:]
+            key = history + position[:, s:e]
+
+        q, q_hist = project(attn.to_q, query, self.history_to_q)
+        k, k_hist = project(attn.to_k, key, self.history_to_k)
+        if self.raw_history and self.history_to_v is None:
             v = split_heads(attn.to_v(active))
             v_hist = split_heads(F.linear(history, attn.to_v.weight))
         else:
-            position = group_position.to(hidden.dtype)
-            q, q_hist = project(attn.to_q, actions + position[:, e:])
-            k, k_hist = project(attn.to_k, history + position[:, s:e])
-            v, v_hist = project(attn.to_v, history)
+            v, v_hist = project(attn.to_v, history, self.history_to_v)
         main = F.scaled_dot_product_attention(q, k, v)
         past = F.scaled_dot_product_attention(q_hist, k_hist, v_hist)
         gate = self.history_alpha.float().tanh().to(main.dtype).view(1, -1, 1, 1)
@@ -65,16 +79,35 @@ class HistoryAttnProcessor(nn.Module):
 
 
 class LoopCoTActionOnlyDiT(LoopCoTDiT):
-    def __init__(self, *args, history_attention=False, history_mode="state", **kwargs):
+    def __init__(
+        self, *args, history_attention=False, history_mode="state",
+        history_detach=False, history_independent_qkv=False, **kwargs,
+    ):
         super().__init__(*args, **kwargs)
+        if not history_attention and (history_detach or history_independent_qkv):
+            raise ValueError("history_detach and history_independent_qkv require history_attention=true.")
         self.history_attention = history_attention
+        self.history_detach = history_detach
         self.delta_history = history_attention and history_mode == "delta"
         if history_attention:
             delta_dim = self.inner_dim if self.delta_history else None
             for i in range(self.pre, self.pre + self.core):
                 if self._uses_self_attention(i):
                     attn = self.transformer_blocks[i].attn1
-                    attn.set_processor(HistoryAttnProcessor(attn.heads, delta_dim))
+                    attn.set_processor(HistoryAttnProcessor(attn, delta_dim, history_independent_qkv))
+        if history_independent_qkv:
+            self.register_load_state_dict_pre_hook(self._load_history_qkv)
+
+    @staticmethod
+    def _load_history_qkv(module, state_dict, prefix, *args):
+        # Old HistoryAttn checkpoints only stored the main projections.
+        keys = {prefix + name for name, _ in module.named_parameters() if ".processor.history_to_" in name}
+        missing = keys - state_dict.keys()
+        if missing == keys and any(k.endswith(".processor.history_alpha") for k in state_dict):
+            for key in keys:
+                state_dict[key] = state_dict[key.replace(".processor.history_to_", ".to_")].clone()
+        elif missing and missing != keys:
+            raise RuntimeError(f"Incomplete history QKV checkpoint: {sorted(missing)}")
 
     def _build_group_position(self, action_group_ids):
         channels = torch.arange(0, self.inner_dim, 2, device=action_group_ids.device, dtype=torch.float32)
@@ -125,6 +158,8 @@ class LoopCoTActionOnlyDiT(LoopCoTDiT):
                 if self.delta_history:
                     delta = (snapshot.float() - previous.float()) / _rms(previous)
                     snapshot = delta.to(active.dtype)
+                if self.history_detach:
+                    snapshot = snapshot.detach()
                 history = snapshot if history is None else torch.cat((history, snapshot), dim=1)
                 group_ids = torch.cat((group_ids, group_ids.new_full((horizon,), index + 2)))
         return outputs if return_exits else outputs[-1]
@@ -144,6 +179,8 @@ class LoopCoTActionOnlyFlowmatchingActionHead(nn.Module):
         self.model = LoopCoTActionOnlyDiT(
             global_token_count=config.num_target_vision_tokens, history_attention=history_attention,
             history_mode=config.get("history_mode", "state"),
+            history_detach=config.get("history_detach", False),
+            history_independent_qkv=config.get("history_independent_qkv", False),
             action_horizon=self.action_horizon, group_pe_scale=config.group_pe_scale,
             loop_split=tuple(config.loop_split), num_loops=config.num_loops,
             attention_modulation=config.attention_modulation, **diffusion_cfg,
