@@ -14,10 +14,11 @@ framework:
     num_loops: 4
     deep_supervision: true
     attention_modulation: none
-    history_attention: false  # true: separate history softmax, false: original joint attention
-    history_mode: state  # state or delta for separate history attention
-    history_detach: false  # stop gradients through stored snapshots only
-    history_independent_qkv: false
+    history_attention: false  # false: joint softmax, true: separate HistoryAttn
+    # delta stores adjacent Core action differences. Only HistoryAttn divides by the previous state's RMS.
+    history_mode: state  # state | delta
+    history_detach: false  # stop gradients only through stored history, in either mode
+    history_independent_qkv: false  # HistoryAttn only
     hidden_size: 768
     add_pos_embed: true
     max_seq_len: 1024

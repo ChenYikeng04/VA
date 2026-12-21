@@ -12,25 +12,49 @@ vision_model=dinov2
 dit_type=DiT-S
 loop_split="[4,6,2]"
 per_device_batch_size=32
-history_mode=state  # delta | state | joint
-history_detach=true
-history_independent_qkv=true
+
+# Edit the defaults after :- or override them with environment variables.
+history_attention=${HISTORY_ATTENTION:-false}              # false: joint CoT, true: HistoryAttn
+history_mode=${HISTORY_MODE:-delta}                         # state | delta
+history_detach=${HISTORY_DETACH:-false}                     # detach stored history only
+history_independent_qkv=${HISTORY_INDEPENDENT_QKV:-false}   # HistoryAttn only
+
+if [[ "$history_mode" == joint ]]; then
+  history_attention=false
+  history_mode=state
+fi
+
+case "${history_attention}:${history_mode}" in
+  false:state) family=CLIPLoopCoTActionOnly ;;
+  false:delta) family=CLIPLoopCoTActionOnlyDelta ;;
+  true:state)  family=CLIPLoopCoTHistoryAttn ;;
+  true:delta)  family=CLIPLoopCoTHistoryAttnDelta ;;
+  *) echo "Invalid history_attention or history_mode: $history_attention / $history_mode" >&2; exit 1 ;;
+esac
+if [[ "$history_attention" == true ]]; then
+  if [[ "$history_detach" == true || "$history_independent_qkv" == true ]]; then
+    family="CLIPLoopCoTHistoryAttnVariants/${history_mode}_detach-${history_detach}_indqkv-${history_independent_qkv}"
+  fi
+else
+  if [[ "$history_independent_qkv" != false ]]; then
+    echo "history_independent_qkv requires history_attention=true" >&2
+    exit 1
+  fi
+  if [[ "$history_detach" == true ]]; then
+    family="CLIPLoopCoTActionOnlyVariants/${history_mode}_detach-true"
+  fi
+fi
+for flag in "$history_detach" "$history_independent_qkv"; do
+  if [[ "$flag" != true && "$flag" != false ]]; then
+    echo "Expected true or false for history flags, got: $flag" >&2
+    exit 1
+  fi
+done
+run_root_dir="./playground/Checkpoints/${family}/RoboTwin"
 
 loop_split=${loop_split//[[:space:]]/}
 IFS=, read -r pre_layers core_layers coda_layers <<< "${loop_split:1:-1}"
 num_layers=$((pre_layers + core_layers + coda_layers))
-history_attention=true
-case "$history_mode" in
-  delta) run_root_dir=./playground/Checkpoints/CLIPLoopCoTHistoryAttnDelta/RoboTwin ;;
-  state) run_root_dir=./playground/Checkpoints/CLIPLoopCoTHistoryAttn/RoboTwin ;;
-  joint) run_root_dir=./playground/Checkpoints/CLIPLoopCoTActionOnly/RoboTwin
-         history_attention=false ;;
-  *) echo "Unknown history_mode: $history_mode" >&2; exit 1 ;;
-esac
-if [[ ${history_detach} != false || ${history_independent_qkv} != false ]]; then
-  variant="${history_mode}_detach-${history_detach}_indqkv-${history_independent_qkv}"
-  run_root_dir=./playground/Checkpoints/CLIPLoopCoTHistoryAttnVariants/${variant}/RoboTwin
-fi
 run_id="${vision_model//\//_}_LoopCoT_${pre_layers}-${core_layers}-${coda_layers}_${dit_type}_80k"
 override_args=()
 num_trajectories=${1:-${NUM_TRAJECTORIES:-}}

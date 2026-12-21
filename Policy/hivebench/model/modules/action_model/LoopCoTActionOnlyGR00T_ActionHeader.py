@@ -84,11 +84,16 @@ class LoopCoTActionOnlyDiT(LoopCoTDiT):
         history_detach=False, history_independent_qkv=False, **kwargs,
     ):
         super().__init__(*args, **kwargs)
-        if not history_attention and (history_detach or history_independent_qkv):
-            raise ValueError("history_detach and history_independent_qkv require history_attention=true.")
+        if not history_attention and history_mode == "joint":  # Legacy launcher spelling.
+            history_mode = "state"
+        if history_mode not in ("state", "delta"):
+            raise ValueError(f"Unknown history_mode: {history_mode!r}. Expected 'state' or 'delta'.")
+        if not history_attention and history_independent_qkv:
+            raise ValueError("history_independent_qkv requires history_attention=true.")
         self.history_attention = history_attention
+        self.history_mode = history_mode
         self.history_detach = history_detach
-        self.delta_history = history_attention and history_mode == "delta"
+        self.delta_history = history_mode == "delta"
         if history_attention:
             delta_dim = self.inner_dim if self.delta_history else None
             for i in range(self.pre, self.pre + self.core):
@@ -156,7 +161,10 @@ class LoopCoTActionOnlyDiT(LoopCoTDiT):
             if index < loops - 1:
                 snapshot = active[:, -horizon:]
                 if self.delta_history:
-                    delta = (snapshot.float() - previous.float()) / _rms(previous)
+                    delta = snapshot.float() - previous.float()
+                    # Joint attention applies AdaLN to raw differences. HistoryAttn uses relative updates.
+                    if self.history_attention:
+                        delta = delta / _rms(previous)
                     snapshot = delta.to(active.dtype)
                 if self.history_detach:
                     snapshot = snapshot.detach()
