@@ -342,3 +342,47 @@ DATASET_NAMED_MIXTURES = {
     ],
 
 }
+
+# The original robotwin_all recipe is the 12-task randomized baseline.
+# All the recipes below keep the robotwin 16-step action horizon.
+ROBOTWIN_TASKS = tuple(sorted(name for name, _, _ in DATASET_NAMED_MIXTURES["robotwin"]))
+ROBOTWIN_HIVE_TASKS = tuple(sorted(name.split("/")[-1] for name, _, _ in DATASET_NAMED_MIXTURES["robotwin_all"]))
+
+
+def _robotwin_split(root, split, tasks=ROBOTWIN_TASKS, weight=1.0):
+    return [(f"{root}/{split}/{task}", weight, "robotwin") for task in tasks]
+
+
+for _root, _prefix, _tasks, _combined in (
+    ("Full", "robotwin", ROBOTWIN_TASKS, "robotwin_full"),
+    ("Official", "robotwin_official", ROBOTWIN_TASKS, "robotwin_official_full"),
+    ("HIVE-RGB", "robotwin_hive_rgb", ROBOTWIN_HIVE_TASKS, "robotwin_hive_rgb_full_12"),
+):
+    _clean = _robotwin_split(_root, "Clean", _tasks)
+    _random = _robotwin_split(_root, "Randomized", _tasks)
+    DATASET_NAMED_MIXTURES[f"{_prefix}_clean_{len(_tasks)}"] = _clean
+    DATASET_NAMED_MIXTURES[f"{_prefix}_random_{len(_tasks)}"] = _random
+    # Each task contributes 50 clean and 500 randomized demonstrations.
+    DATASET_NAMED_MIXTURES[_combined] = _robotwin_split(_root, "Clean", _tasks, 0.1) + _random
+
+DATASET_NAMED_MIXTURES["robotwin_official_random_12"] = _robotwin_split(
+    "Official", "Randomized", ROBOTWIN_HIVE_TASKS
+)
+for _task in ROBOTWIN_TASKS:
+    for _split, _suffix in (("Clean", "clean"), ("Randomized", "random")):
+        DATASET_NAMED_MIXTURES[f"robotwin_official_{_suffix}_{_task}"] = _robotwin_split(
+            "Official", _split, [_task]
+        )
+
+# OpenMOSS stores one directory per split. Each path here selects a task
+# inside that split, with the same 16-step AgileX transform used by HIVE.
+for _tasks in (ROBOTWIN_HIVE_TASKS, ROBOTWIN_TASKS):
+    _size = len(_tasks)
+    _clean = [(f"clean/{task}", 1.0, "robotwin") for task in _tasks]
+    _random = [(f"random/{task}", 1.0, "robotwin") for task in _tasks]
+    DATASET_NAMED_MIXTURES[f"robotwin_v3_clean_{_size}"] = _clean
+    DATASET_NAMED_MIXTURES[f"robotwin_v3_random_{_size}"] = _random
+    DATASET_NAMED_MIXTURES[f"robotwin_v3_full_{_size}"] = [
+        (name, 0.1, robot) for name, _, robot in _clean
+    ] + _random
+DATASET_NAMED_MIXTURES["robotwin_v3_full"] = DATASET_NAMED_MIXTURES["robotwin_v3_full_50"]

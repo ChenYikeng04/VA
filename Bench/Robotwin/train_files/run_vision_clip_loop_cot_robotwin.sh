@@ -1,6 +1,13 @@
 #!/bin/bash
 # Optional first argument overrides the number of trajectories per task.
 set -e
+
+# 修改 train_dataset 选择训练集，留空沿用 YAML。Clean 每任务有 50 条，默认全部使用。
+# 原始 HIVE 12 任务  robotwin_all
+# OpenMOSS 12 任务   robotwin_v3_clean_12  | robotwin_v3_random_12 | robotwin_v3_full_12
+# OpenMOSS 50 任务   robotwin_v3_clean_50  | robotwin_v3_random_50 | robotwin_v3_full
+train_dataset=""          # 默认 robotwin_all，混合全部 50 个任务填 robotwin_v3_full
+
 script_path=$(realpath "${BASH_SOURCE[0]}")
 project_root=$(cd "$(dirname "${script_path}")/../../.." && pwd)
 cd "${project_root}"
@@ -24,6 +31,11 @@ if [[ -n "${num_trajectories}" ]]; then
 fi
 if [[ -n "${TRAJECTORY_SUBSET_SEED:-}" ]]; then
   override_args+=(--datasets.vla_data.trajectory_subset_seed "${TRAJECTORY_SUBSET_SEED}")
+fi
+DATA_MIX="${DATA_MIX:-$train_dataset}"
+if [[ -n "${DATA_MIX}" ]]; then
+  override_args+=(--datasets.vla_data.data_mix "${DATA_MIX}")
+  run_id+="_${DATA_MIX}"
 fi
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"

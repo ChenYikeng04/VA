@@ -33,7 +33,7 @@ framework:
       final_dropout: true
       interleave_self_attention: true
       norm_type: ada_norm
-      num_layers: 16 # initial 16 
+      num_layers: 8 # initial 16 
       positional_embeddings: null
 datasets:
   vla_data:
@@ -55,9 +55,9 @@ datasets:
     trajectory_subset_seed: 42
 trainer:
   epochs: 100
-  max_train_steps: 80000 # initial 100000
-  num_warmup_steps: 5000 # initial 5000
-  save_interval: 80000
+  max_train_steps: 60000 # initial 100000
+  num_warmup_steps: 3000 # initial 5000
+  save_interval: 60000
   eval_interval: 999999
   learning_rate:
     base: 1.0e-04

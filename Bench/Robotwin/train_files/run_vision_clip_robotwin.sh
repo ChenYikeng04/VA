@@ -1,6 +1,13 @@
 #!/bin/bash
 # HIVE-Bench: RobotWin multi-task training with a pluggable vision encoder + CLIP text.
 # Run from the HIVE-Bench root. An optional first argument overrides YAML trajectory count.
+
+# 修改 train_dataset 选择训练集，留空沿用 YAML。Clean 每任务有 50 条，默认全部使用。
+# 原始 HIVE 12 任务  robotwin_all
+# OpenMOSS 12 任务   robotwin_v3_clean_12  | robotwin_v3_random_12 | robotwin_v3_full_12
+# OpenMOSS 50 任务   robotwin_v3_clean_50  | robotwin_v3_random_50 | robotwin_v3_full
+train_dataset="robotwin_v3_clean_50"          # 默认 robotwin_all，混合全部 50 个任务填 robotwin_v3_full
+
 Framework_name=VisionCLIPGR00T
 freeze_module_list='text_encoder,vision_encoder'
 DIT_TYPE=DiT-B
@@ -10,7 +17,7 @@ if [[ -n "${VISION_MODEL}" ]]; then
   vision_model_args+=(--framework.vision_model "${VISION_MODEL}")
 fi
 config_yaml=./Bench/Robotwin/train_files/vision_clip_robotwin.yaml
-run_root_dir=./playground/Checkpoints/CLIPGR00T/RoboTwin
+run_root_dir=./playground/Checkpoints/CLIPGR00T/RoboTwin_clean
 # With no override, YAML remains the source of truth (500 trajectories by default).
 num_trajectories=${1:-${NUM_TRAJECTORIES:-}}
 trajectory_subset_seed=${TRAJECTORY_SUBSET_SEED:-}
@@ -23,7 +30,7 @@ fi
 if [[ -n "${trajectory_subset_seed}" ]]; then
   data_override_args+=(--datasets.vla_data.trajectory_subset_seed "${trajectory_subset_seed}")
 fi
-run_id="dinov2_gr00t_layer16_${DIT_TYPE}_80k"
+run_id="dinov2_gr00t_layer8_${DIT_TYPE}_60k"
 export CUDA_VISIBLE_DEVICES=4,5,6,7
 train_compute_dtype=bf16 # legacy or bf16
 if [[ "${train_compute_dtype}" == bf16 ]]; then
@@ -33,6 +40,11 @@ image_preprocess=worker_fast
 # if [[ "${image_preprocess}" != legacy ]]; then
 #   run_id+="_${image_preprocess}"
 # fi
+DATA_MIX="${DATA_MIX:-$train_dataset}"
+if [[ -n "${DATA_MIX}" ]]; then
+  data_override_args+=(--datasets.vla_data.data_mix "${DATA_MIX}")
+  run_id+="_${DATA_MIX}"
+fi
 output_dir=${run_root_dir}/${run_id}
 mkdir -p "${output_dir}"
 cp "$0" "${output_dir}/"

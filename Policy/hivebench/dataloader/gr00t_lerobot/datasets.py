@@ -426,7 +426,6 @@ class LeRobotSingleDataset(Dataset):
             self.tag = embodiment_tag
 
         self._init_action_mode()
-        self._metadata = self._get_metadata(EmbodimentTag(self.tag))
 
         # LeRobot-specific config
         self._lerobot_modality_meta = self._get_lerobot_modality_meta()
@@ -441,6 +440,7 @@ class LeRobotSingleDataset(Dataset):
 
         self._trajectory_ids, self._trajectory_lengths = self._get_trajectories()
         self._select_trajectory_subset()
+        self._metadata = self._get_metadata(EmbodimentTag(self.tag))
         self._modality_keys = self._get_modality_keys()
         self._delta_indices = self._get_delta_indices()
         self._all_steps = self._get_all_steps()
@@ -555,14 +555,8 @@ class LeRobotSingleDataset(Dataset):
         """
 
         # 1. Modality metadata
-        modality_meta_path = self.dataset_path / LE_ROBOT_MODALITY_FILENAME
-        assert (
-            modality_meta_path.exists()
-        ), f"Please provide a {LE_ROBOT_MODALITY_FILENAME} file in {self.dataset_path}"
-        # 1.1. State and action modalities
         simplified_modality_meta: dict[str, dict] = {}
-        with open(modality_meta_path, "r") as f:
-            le_modality_meta = LeRobotModalityMetadata.model_validate(json.load(f))
+        le_modality_meta = self.lerobot_modality_meta
         for modality in ["state", "action"]:
             simplified_modality_meta[modality] = {}
             le_state_action_meta: dict[str, LeRobotStateActionMetadata] = getattr(
@@ -584,12 +578,7 @@ class LeRobotSingleDataset(Dataset):
                 }
 
         # 1.2. Video modalities
-        le_info_path = self.dataset_path / LE_ROBOT_INFO_FILENAME
-        assert (
-            le_info_path.exists()
-        ), f"Please provide a {LE_ROBOT_INFO_FILENAME} file in {self.dataset_path}"
-        with open(le_info_path, "r") as f:
-            le_info = json.load(f)
+        le_info = self.lerobot_info_meta
         simplified_modality_meta["video"] = {}
         for new_key in le_modality_meta.video:
             original_key = le_modality_meta.video[new_key].original_key
@@ -612,8 +601,36 @@ class LeRobotSingleDataset(Dataset):
                 "fps": fps,
             }
 
+        le_statistics = self._get_statistics(le_modality_meta)
+        for stat in le_statistics.values():
+            DatasetStatisticalValues.model_validate(stat)
 
-        # 2. Dataset statistics
+        dataset_statistics = {}
+        for our_modality in ["state", "action"]:
+            dataset_statistics[our_modality] = {}
+            for subkey in simplified_modality_meta[our_modality]:
+                dataset_statistics[our_modality][subkey] = {}
+                state_action_meta = le_modality_meta.get_key_meta(f"{our_modality}.{subkey}")
+                assert isinstance(state_action_meta, LeRobotStateActionMetadata)
+                le_modality = state_action_meta.original_key
+                for stat_name in le_statistics[le_modality]:
+                    indices = np.arange(
+                        state_action_meta.start,
+                        state_action_meta.end,
+                    )
+                    stat = np.array(le_statistics[le_modality][stat_name])
+                    dataset_statistics[our_modality][subkey][stat_name] = stat[indices].tolist()
+
+        # 3. Full dataset metadata
+        metadata = DatasetMetadata(
+            statistics=dataset_statistics,  # type: ignore
+            modalities=simplified_modality_meta,  # type: ignore
+            embodiment_tag=embodiment_tag,
+        )
+
+        return metadata
+
+    def _get_statistics(self, le_modality_meta):
         def is_main():
             return (not dist.is_initialized()) or dist.get_rank() == 0
         
@@ -743,35 +760,7 @@ class LeRobotSingleDataset(Dataset):
 
         # Validate selected mode stats
         selected_mode = action_mode if action_mode in le_statistics_by_mode else "abs"
-        le_statistics = le_statistics_by_mode[selected_mode]
-        for stat in le_statistics.values():
-            DatasetStatisticalValues.model_validate(stat)
-
-
-        dataset_statistics = {}
-        for our_modality in ["state", "action"]:
-            dataset_statistics[our_modality] = {}
-            for subkey in simplified_modality_meta[our_modality]:
-                dataset_statistics[our_modality][subkey] = {}
-                state_action_meta = le_modality_meta.get_key_meta(f"{our_modality}.{subkey}")
-                assert isinstance(state_action_meta, LeRobotStateActionMetadata)
-                le_modality = state_action_meta.original_key
-                for stat_name in le_statistics[le_modality]:
-                    indices = np.arange(
-                        state_action_meta.start,
-                        state_action_meta.end,
-                    )
-                    stat = np.array(le_statistics[le_modality][stat_name])
-                    dataset_statistics[our_modality][subkey][stat_name] = stat[indices].tolist()
-
-        # 3. Full dataset metadata
-        metadata = DatasetMetadata(
-            statistics=dataset_statistics,  # type: ignore
-            modalities=simplified_modality_meta,  # type: ignore
-            embodiment_tag=embodiment_tag,
-        )
-
-        return metadata
+        return le_statistics_by_mode[selected_mode]
 
     def _get_trajectories(self) -> tuple[np.ndarray, np.ndarray]:
         """Get the trajectories in the dataset."""

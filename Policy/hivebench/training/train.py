@@ -96,6 +96,12 @@ from hivebench.dataloader import build_dataloader
 def prepare_data(cfg, accelerator, model) -> DataLoader:
     """prepare training data"""
     data_cfg = cfg.datasets.vla_data
+    if data_cfg.data_mix.startswith("robotwin_v3_"):
+        # Record the actual read-only release in the checkpoint configuration.
+        from hivebench.dataloader.gr00t_lerobot.robotwin_v3 import resolve_root
+
+        data_cfg.data_root_dir = str(resolve_root(data_cfg))
+        data_cfg.lerobot_version = "v3.0"
     mode = data_cfg.get("image_preprocess", "legacy")
     logger.info(f"Creating VLA Dataset with Mixture `{data_cfg.data_mix}` and image_preprocess={mode}")
     image_processor = None

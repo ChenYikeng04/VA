@@ -2,6 +2,13 @@
 set -euo pipefail
 
 # 从 HIVE-Bench 根目录运行；不同 encoder 保持原生预处理和完整视觉深度。
+
+# 修改 train_dataset 选择训练集，留空沿用 YAML。Clean 每任务有 50 条，默认全部使用。
+# 原始 HIVE 12 任务  robotwin_all
+# OpenMOSS 12 任务   robotwin_v3_clean_12  | robotwin_v3_random_12 | robotwin_v3_full_12
+# OpenMOSS 50 任务   robotwin_v3_clean_50  | robotwin_v3_random_50 | robotwin_v3_full
+train_dataset=""          # 默认 robotwin_all，混合全部 50 个任务填 robotwin_v3_full
+
 vision_model="dinov2"
 run_root_dir=./playground/Checkpoints/PI/RoboTwin
 freeze_module_list="vision_encoder"
@@ -26,8 +33,10 @@ fi
 if [[ -n "${TRAJECTORY_SUBSET_SEED:-}" ]]; then
   data_override_args+=(--datasets.vla_data.trajectory_subset_seed "${TRAJECTORY_SUBSET_SEED}")
 fi
-if [[ -n "${DATA_MIX:-}" ]]; then
+DATA_MIX="${DATA_MIX:-$train_dataset}"
+if [[ -n "${DATA_MIX}" ]]; then
   data_override_args+=(--datasets.vla_data.data_mix "${DATA_MIX}")
+  run_id+="_${DATA_MIX}"
 fi
 
 export CUDA_VISIBLE_DEVICES=0,1,2,3

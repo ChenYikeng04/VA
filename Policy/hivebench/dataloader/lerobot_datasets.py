@@ -16,6 +16,7 @@ from PIL import Image
 from hivebench.dataloader.gr00t_lerobot.datasets import LeRobotSingleDataset, LeRobotMixtureDataset
 from hivebench.dataloader.gr00t_lerobot.registry import DATASET_NAMED_MIXTURES, ROBOT_TYPE_CONFIG_MAP, ROBOT_TYPE_TO_EMBODIMENT_TAG
 from hivebench.dataloader.gr00t_lerobot.embodiment_tags import EmbodimentTag
+from hivebench.dataloader.gr00t_lerobot.robotwin_v3 import OpenMOSSRobotwinDataset, OpenMOSSSplit, resolve_root
 
 def collate_fn(batch):
     return batch
@@ -61,12 +62,18 @@ class FutureVisionLeRobotSingleDataset(LeRobotSingleDataset):
         return sample
 
 
+class FutureOpenMOSSRobotwinDataset(FutureVisionLeRobotSingleDataset, OpenMOSSRobotwinDataset):
+    """Use the same episode boundary mask for current and future v3 observations."""
+
+
 def make_LeRobotSingleDataset(
     data_root_dir: Path | str,
     data_name: str,
     robot_type: str,
     delete_pause_frame: bool = False,
     data_cfg: dict | None = None,
+    *,
+    v3_sources: dict | None = None,
 ) -> LeRobotSingleDataset:
     """
     Make a LeRobotSingleDataset object.
@@ -81,7 +88,7 @@ def make_LeRobotSingleDataset(
     data_config = ROBOT_TYPE_CONFIG_MAP[robot_type]
     modality_config = data_config.modality_config()
     transforms = data_config.transform()
-    dataset_path = data_root_dir / data_name
+    dataset_args = {"dataset_path": Path(data_root_dir) / data_name}
     if robot_type not in ROBOT_TYPE_TO_EMBODIMENT_TAG:
         print(f"Warning: Robot type {robot_type} not found in ROBOT_TYPE_TO_EMBODIMENT_TAG, using {EmbodimentTag.NEW_EMBODIMENT} as default")
         embodiment_tag = EmbodimentTag.NEW_EMBODIMENT
@@ -95,8 +102,17 @@ def make_LeRobotSingleDataset(
         modality_config["video"].delta_indices = [0, data_cfg.get("future_obs_offset", 15)]
         modality_config["video"].modality_keys = list(data_cfg.camera_keys)
         dataset_cls = FutureVisionLeRobotSingleDataset
+    if v3_sources is not None:
+        split, task = data_name.split("/")
+        if split not in v3_sources:
+            v3_sources[split] = OpenMOSSSplit(Path(data_root_dir) / split)
+        dataset_args = {"source": v3_sources[split], "task": task}
+        dataset_cls = (
+            FutureOpenMOSSRobotwinDataset if dataset_cls is FutureVisionLeRobotSingleDataset
+            else OpenMOSSRobotwinDataset
+        )
     return dataset_cls(
-        dataset_path=dataset_path,
+        **dataset_args,
         modality_configs=modality_config,
         transforms=transforms,
         embodiment_tag=embodiment_tag,
@@ -120,6 +136,21 @@ def get_vla_dataset(
     data_mix = data_cfg.data_mix
     delete_pause_frame = data_cfg.get("delete_pause_frame", False)
     mixture_spec = DATASET_NAMED_MIXTURES[data_mix]
+    v3_sources = None
+    if data_mix.startswith("robotwin_v3_"):
+        data_root_dir = resolve_root(data_cfg)
+        v3_sources = {}
+        print(f"Reading OpenMOSS RoboTwin v3 from {data_root_dir}")
+    if data_mix.startswith(("robotwin_official_", "robotwin_hive_rgb_")):
+        missing = [
+            name for name, _, _ in mixture_spec
+            if not (Path(data_root_dir) / name / "meta/source.json").is_file()
+        ]
+        if missing:
+            raise FileNotFoundError(
+                f"{data_mix} is incomplete, missing {len(missing)}/{len(mixture_spec)} task splits "
+                f"under {data_root_dir}. First missing: {', '.join(missing[:4])}"
+            )
     included_datasets, filtered_mixture_spec = set(), []
     for d_name, d_weight, robot_type in mixture_spec:  
         dataset_key = (d_name, robot_type)  
@@ -132,7 +163,11 @@ def get_vla_dataset(
 
     dataset_mixture = []
     for d_name, d_weight, robot_type in filtered_mixture_spec:
-        dataset_mixture.append((make_LeRobotSingleDataset(Path(data_root_dir), d_name, robot_type, delete_pause_frame=delete_pause_frame, data_cfg=data_cfg), d_weight))
+        dataset = make_LeRobotSingleDataset(
+            Path(data_root_dir), d_name, robot_type, delete_pause_frame=delete_pause_frame,
+            data_cfg=data_cfg, v3_sources=v3_sources,
+        )
+        dataset_mixture.append((dataset, d_weight))
 
     return LeRobotMixtureDataset(
         dataset_mixture,
