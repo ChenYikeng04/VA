@@ -6,9 +6,10 @@ from torch import nn
 from torch.distributions import Beta
 from torch.utils.checkpoint import checkpoint
 
-from .GR00T_ActionHeader import ActionEncoder, DiTConfig, MLP
 from .flow_matching_head.cross_attention_dit import DiT
+from .GR00T_ActionHeader import MLP, ActionEncoder, DiTConfig
 from .loopcd_guidance import compute_adaptive_strength, resolve_loopcd_options
+from .looped_correction_loss import compute_correction_loss
 
 
 def _exclusive_self_attention(output, value):
@@ -169,6 +170,21 @@ class LoopedFlowmatchingActionHead(nn.Module):
             raise ValueError("action_horizon must equal future_action_window_size + 1.")
         if min(self.action_dim, self.action_horizon, self.num_inference_timesteps) <= 0:
             raise ValueError("Action dimensions and inference steps must be positive.")
+        # An explicit 'none' logs the same diagnostics as S1/S2. Legacy configs skip them.
+        self.correction_mode = config.get("correction_mode")
+        if self.correction_mode is not None:
+            self.correction_weight = config.get("correction_weight", 0.5)
+            self.correction_segment_size = config.get("correction_segment_size", 4)
+            if self.correction_mode not in ("none", "s1", "s2"):
+                raise ValueError("correction_mode must be 'none', 's1' or 's2'.")
+            if not self.deep_supervision or self.model.num_loops < 2:
+                raise ValueError("Correction supervision requires deep supervision and at least two loops.")
+            size = self.correction_segment_size
+            if self.action_dim != 14 or not isinstance(size, int) or size <= 0 or self.action_horizon % size:
+                raise ValueError("Expected 14 action dimensions and a positive segment size dividing the horizon.")
+            if self.correction_weight < 0:
+                raise ValueError("correction_weight must be nonnegative.")
+
         self.state_encoder = MLP(config.state_dim, config.hidden_size, width) if config.state_dim else None
         self.action_encoder = ActionEncoder(config.action_dim, width)
         self.action_decoder = MLP(self.model.config.output_dim, config.hidden_size, config.action_dim)
@@ -203,7 +219,7 @@ class LoopedFlowmatchingActionHead(nn.Module):
             return [self.action_decoder(output)[:, -actions.shape[1]:] for output in outputs]
         return self.action_decoder(outputs)[:, -actions.shape[1]:]
 
-    def forward(self, vl_embs, actions, state=None, encoder_attention_mask=None):
+    def forward(self, vl_embs, actions, state=None, encoder_attention_mask=None, *, return_loss_metrics=False):
         if actions.ndim != 3 or actions.shape[1:] != (self.action_horizon, self.action_dim):
             raise ValueError(f"Expected actions [B, {self.action_horizon}, {self.action_dim}].")
         noise = torch.randn_like(actions)
@@ -219,7 +235,27 @@ class LoopedFlowmatchingActionHead(nn.Module):
         if not self.deep_supervision:
             predictions = [predictions]
         losses = [((pred - velocity) ** 2).mean() for pred in predictions]
-        return losses[-1] + torch.stack(losses[:-1]).mean() if len(losses) > 1 else losses[0]
+        action_loss = losses[-1] + torch.stack(losses[:-1]).mean() if len(losses) > 1 else losses[0]
+        total_loss = action_loss
+        metrics = {}
+        if self.correction_mode is not None:
+            correction, metrics = compute_correction_loss(
+                predictions, velocity, self.correction_mode, self.correction_segment_size,
+            )
+            weighted = self.correction_weight * correction
+            if self.correction_mode != "none" and self.correction_weight:
+                total_loss = action_loss + weighted
+            metrics["correction/loss"] = correction.detach()
+            metrics["correction/weighted_loss"] = weighted.detach()
+
+        if not return_loss_metrics:
+            return total_loss
+
+        # Without deep supervision only the final exit was decoded.
+        first_exit = 1 if self.deep_supervision else self.model.num_loops
+        for i, loss in enumerate(losses, start=first_exit):
+            metrics[f"exit_{i}/action_loss"] = loss.detach()
+        return {"loss_total": total_loss, "action_loss": action_loss, "loss_metrics": metrics}
 
     def _predict_velocity_loopcd(self, condition, actions, timesteps, state_features, mask, num_loops, options):
         features = self.action_encoder(actions, timesteps)

@@ -79,12 +79,12 @@ class VisionCLIPLoopedGR00T(baseframework):
                 vision_batch_field(batch, "action"), device=condition.device, dtype=condition.dtype,
             )[:, -(self.future_action_window_size + 1):]
             repeats = self.config.framework.action_model.get("repeated_diffusion_steps", 4)
-            loss = self.action_model(
+            return self.action_model(
                 condition.repeat(repeats, 1, 1), actions.repeat(repeats, 1, 1),
                 state.repeat(repeats, 1, 1) if state is not None else None,
                 encoder_attention_mask=mask.repeat(repeats, 1, 1, 1),
+                return_loss_metrics=True,
             )
-        return {"action_loss": loss}
 
     @torch.inference_mode()
     def predict_action(self, examples, **kwargs):
