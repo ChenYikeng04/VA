@@ -608,6 +608,7 @@ def main(cfg) -> None:
     # create output directory and save config
     setup_directories(cfg=cfg)
     # build model
+    set_seed(int(cfg.get("seed", 3047)))
     vla = build_framework(cfg)
     # prepare data
     vla_train_dataloader = prepare_data(cfg=cfg, accelerator=accelerator, model=vla)
