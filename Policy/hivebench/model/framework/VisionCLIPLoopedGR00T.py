@@ -69,11 +69,13 @@ class VisionCLIPLoopedGR00T(baseframework):
             state = torch.as_tensor(state, device=condition.device, dtype=condition.dtype)
             if state.ndim == 2:
                 state = state[:, None]
-        return condition, state, mask[:, None, None]
+        return condition, state, mask[:, None, None], image_hidden.shape[1]
 
     def forward(self, examples=None, **kwargs):
         images, instructions, batch = unpack_vision_batch(examples)
-        condition, state, mask = self._encode_condition(images, instructions, vision_batch_field(batch, "state"))
+        condition, state, mask, n_visual = self._encode_condition(
+            images, instructions, vision_batch_field(batch, "state"),
+        )
         with torch.autocast(condition.device.type, dtype=self._action_train_dtype):
             actions = torch.as_tensor(
                 vision_batch_field(batch, "action"), device=condition.device, dtype=condition.dtype,
@@ -82,17 +84,20 @@ class VisionCLIPLoopedGR00T(baseframework):
             return self.action_model(
                 condition.repeat(repeats, 1, 1), actions.repeat(repeats, 1, 1),
                 state.repeat(repeats, 1, 1) if state is not None else None,
-                encoder_attention_mask=mask.repeat(repeats, 1, 1, 1),
+                encoder_attention_mask=mask.repeat(repeats, 1, 1, 1), num_visual_tokens=n_visual,
                 return_loss_metrics=True,
             )
 
     @torch.inference_mode()
     def predict_action(self, examples, **kwargs):
         images, instructions, batch = unpack_vision_batch(examples)
-        condition, state, mask = self._encode_condition(images, instructions, vision_batch_field(batch, "state"))
+        condition, state, mask, n_visual = self._encode_condition(
+            images, instructions, vision_batch_field(batch, "state"),
+        )
         with torch.autocast(condition.device.type, dtype=torch.float32):
             actions = self.action_model.predict_action(
                 condition, state, encoder_attention_mask=mask, num_loops=kwargs.get("num_loops"),
+                num_visual_tokens=n_visual,
                 **{key: value for key, value in kwargs.items() if key.startswith("loopcd_")},
             )
         return {"normalized_actions": actions.cpu().float().numpy()}

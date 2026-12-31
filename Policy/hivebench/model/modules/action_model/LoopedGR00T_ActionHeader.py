@@ -56,8 +56,70 @@ class ModulatedAttnProcessor(nn.Module):
         return attn.to_out[1](attn.to_out[0](output))
 
 
+def _heads(x, heads):
+    return x.unflatten(-1, (heads, -1)).transpose(1, 2)
+
+
+class ActionGuidedQuery(nn.Module):
+    """Use the preceding self-attention's G→A weights to steer visual queries."""
+
+    def __init__(self, attn, config):
+        super().__init__()
+        self.base = attn.processor
+        self.alpha = nn.Parameter(torch.zeros(attn.heads))
+        self.actions = config.action_horizon
+        self.future = slice(-self.actions - config.num_target_vision_tokens, -self.actions)
+        self.centered = config.agvq_query_mode == "centered"
+        self.visual_only = config.agvq_visual_only
+
+    def route(self, block, hidden, temb):
+        # Recompute only G rows, keeping the original self-attention on fused SDPA.
+        attn = block.attn1
+        x = block.norm1(hidden, temb) if block.norm_type == "ada_norm" else block.norm1(hidden)
+        if block.pos_embed is not None:
+            x = block.pos_embed(x)
+        q = _heads(attn.to_q(x[:, self.future]), attn.heads)
+        k = _heads(attn.to_k(x), attn.heads)
+        weights = ((q @ k.transpose(-2, -1)) * attn.scale).float().softmax(-1)
+        return F.normalize(weights[..., -self.actions:].mean(1), p=1, dim=-1)
+
+    def forward(self, attn, hidden_states, encoder_hidden_states, attention_mask=None):
+        if torch.is_tensor(encoder_hidden_states):
+            return self.base(attn, hidden_states, encoder_hidden_states, attention_mask)
+
+        memory, route, n_visual = encoder_hidden_states
+        q = _heads(attn.to_q(hidden_states), attn.heads)
+        k = _heads(attn.to_k(memory), attn.heads)
+        v = _heads(attn.to_v(memory), attn.heads)
+        actions = q[:, :, -self.actions:]
+        if self.centered:
+            actions = actions - actions.mean(2, keepdim=True)
+        g = q[:, :, self.future]
+        delta = route[:, None].to(q.dtype) @ actions
+        guided = g + self.alpha.float().tanh().to(q.dtype)[None, :, None, None] * delta
+
+        sdpa = F.scaled_dot_product_attention
+        if self.visual_only:
+            out = sdpa(q, k, v, attn_mask=attention_mask)
+            # An image indicator as V gives the original visual mass without materializing QKᵀ.
+            indicator = v.new_zeros(v.shape[-2:])
+            indicator[:n_visual] = 1
+            mass = sdpa(g, k, indicator.expand_as(v), attn_mask=attention_mask)[..., :1]
+            kv = k[:, :, :n_visual], v[:, :, :n_visual]
+            image_mask = None if attention_mask is None else attention_mask[..., :n_visual]
+            change = sdpa(guided, *kv, attn_mask=image_mask) - sdpa(g, *kv, attn_mask=image_mask)
+            out = out.clone()
+            out[:, :, self.future] += mass * change
+        else:
+            q = q.clone()
+            q[:, :, self.future] = guided
+            out = sdpa(q, k, v, attn_mask=attention_mask)
+
+        return attn.to_out[1](attn.to_out[0](out.transpose(1, 2).flatten(2)))
+
+
 class LoopedDiT(DiT):
-    def __init__(self, loop_split, num_loops=4, attention_modulation="gated", **kwargs):
+    def __init__(self, loop_split, num_loops=4, attention_modulation="gated", agvq=None, **kwargs):
         super().__init__(**kwargs)
         if len(loop_split) != 3 or any(not isinstance(n, int) or n <= 0 for n in loop_split):
             raise ValueError("loop_split must contain three positive block counts.")
@@ -88,11 +150,26 @@ class LoopedDiT(DiT):
                     ModulatedAttnProcessor(self.inner_dim, self.config.num_attention_heads, mode)
                 )
 
-    def _run_blocks(self, hidden, start, stop, condition, temb, mask):
+        self.agvq_start_loop = None
+        if agvq is not None:
+            if self.core < 4 or not self._uses_self_attention(self.pre + 1) or cross_mode:
+                raise ValueError("AGVQ requires two Cross/Self pairs with standard cross-attention.")
+            self.agvq_start_loop = agvq.agvq_start_loop
+            cross = self.transformer_blocks[self.pre + 2].attn1
+            cross.set_processor(ActionGuidedQuery(cross, agvq))
+
+    def _run_blocks(self, hidden, start, stop, condition, temb, mask, loop=0, num_visual_tokens=None):
+        guided = self.agvq_start_loop is not None and loop >= self.agvq_start_loop
         for index in range(start, stop):
             is_self = self._uses_self_attention(index)
-            inputs = (hidden, None, None if is_self else condition, None if is_self else mask, temb)
             block = self.transformer_blocks[index]
+            memory = None if is_self else condition
+            if guided and index == self.pre + 1:
+                processor = self.transformer_blocks[index + 1].attn1.processor
+                route = processor.route(block, hidden, temb)
+            elif guided and index == self.pre + 2:
+                memory = (condition, route, num_visual_tokens)
+            inputs = (hidden, None, memory, None if is_self else mask, temb)
             if self.gradient_checkpointing and self.training and torch.is_grad_enabled():
                 hidden = checkpoint(block, *inputs, use_reentrant=False)
             else:
@@ -109,7 +186,7 @@ class LoopedDiT(DiT):
 
     def forward(
         self, hidden_states, encoder_hidden_states, timestep,
-        encoder_attention_mask=None, return_exits=False, num_loops=None,
+        encoder_attention_mask=None, return_exits=False, num_loops=None, num_visual_tokens=None,
     ):
         loops = self.num_loops if num_loops is None else num_loops
         if not isinstance(loops, int) or loops < 1:
@@ -123,6 +200,7 @@ class LoopedDiT(DiT):
         for index in range(loops):
             hidden = self._run_blocks(
                 hidden, self.pre, self.pre + self.core, condition, temb, encoder_attention_mask,
+                loop=index + 1, num_visual_tokens=num_visual_tokens,
             )
             if return_exits or index == loops - 1:
                 predictions.append(self._decode(hidden, condition, temb, encoder_attention_mask))
@@ -130,7 +208,7 @@ class LoopedDiT(DiT):
 
     def collect_loop_states(
         self, hidden_states, encoder_hidden_states, timestep, reference_loop,
-        encoder_attention_mask=None, num_loops=None,
+        encoder_attention_mask=None, num_loops=None, num_visual_tokens=None,
     ):
         """Collect complete core exits without running post or changing the recurrence."""
         loops = self.num_loops if num_loops is None else num_loops
@@ -144,6 +222,7 @@ class LoopedDiT(DiT):
         for index in range(loops):
             hidden = self._run_blocks(
                 hidden, self.pre, self.pre + self.core, condition, temb, encoder_attention_mask,
+                loop=index + 1, num_visual_tokens=num_visual_tokens,
             )
             if index + 1 == reference_loop:
                 reference = hidden.clone()
@@ -159,7 +238,8 @@ class LoopedFlowmatchingActionHead(nn.Module):
         width = diffusion_cfg["input_embedding_dim"]
         self.model = LoopedDiT(
             loop_split=tuple(config.loop_split), num_loops=config.num_loops,
-            attention_modulation=config.attention_modulation, **diffusion_cfg,
+            attention_modulation=config.attention_modulation,
+            agvq=config if config.get("action_guided_query", False) else None, **diffusion_cfg,
         )
         self.model.gradient_checkpointing = bool(full_config.trainer.get("enable_gradient_checkpointing", False))
         self.deep_supervision = bool(config.deep_supervision)
@@ -204,6 +284,7 @@ class LoopedFlowmatchingActionHead(nn.Module):
 
     def _predict_velocity(
         self, condition, actions, timesteps, state_features, mask=None, return_exits=False, num_loops=None,
+        num_visual_tokens=None,
     ):
         features = self.action_encoder(actions, timesteps)
         if self.config.add_pos_embed:
@@ -214,12 +295,16 @@ class LoopedFlowmatchingActionHead(nn.Module):
         outputs = self.model(
             torch.cat(tokens, dim=1), condition, timesteps,
             encoder_attention_mask=mask, return_exits=return_exits, num_loops=num_loops,
+            num_visual_tokens=num_visual_tokens,
         )
         if return_exits:
             return [self.action_decoder(output)[:, -actions.shape[1]:] for output in outputs]
         return self.action_decoder(outputs)[:, -actions.shape[1]:]
 
-    def forward(self, vl_embs, actions, state=None, encoder_attention_mask=None, *, return_loss_metrics=False):
+    def forward(
+        self, vl_embs, actions, state=None, encoder_attention_mask=None, num_visual_tokens=None,
+        *, return_loss_metrics=False,
+    ):
         if actions.ndim != 3 or actions.shape[1:] != (self.action_horizon, self.action_dim):
             raise ValueError(f"Expected actions [B, {self.action_horizon}, {self.action_dim}].")
         noise = torch.randn_like(actions)
@@ -230,7 +315,7 @@ class LoopedFlowmatchingActionHead(nn.Module):
         state_features = self.state_encoder(state) if state is not None else None
         predictions = self._predict_velocity(
             vl_embs, noisy_actions, timesteps, state_features, encoder_attention_mask,
-            return_exits=self.deep_supervision,
+            return_exits=self.deep_supervision, num_visual_tokens=num_visual_tokens,
         )
         if not self.deep_supervision:
             predictions = [predictions]
@@ -257,7 +342,9 @@ class LoopedFlowmatchingActionHead(nn.Module):
             metrics[f"exit_{i}/action_loss"] = loss.detach()
         return {"loss_total": total_loss, "action_loss": action_loss, "loss_metrics": metrics}
 
-    def _predict_velocity_loopcd(self, condition, actions, timesteps, state_features, mask, num_loops, options):
+    def _predict_velocity_loopcd(
+        self, condition, actions, timesteps, state_features, mask, num_loops, options, num_visual_tokens=None,
+    ):
         features = self.action_encoder(actions, timesteps)
         if self.config.add_pos_embed:
             positions = torch.arange(actions.shape[1], device=actions.device)
@@ -267,6 +354,7 @@ class LoopedFlowmatchingActionHead(nn.Module):
         condition = condition.contiguous()
         final, reference, temb = self.model.collect_loop_states(
             torch.cat(tokens, dim=1), condition, timesteps, options["loopcd_reference_loop"], mask, num_loops,
+            num_visual_tokens=num_visual_tokens,
         )
 
         def decode(hidden):
@@ -285,7 +373,7 @@ class LoopedFlowmatchingActionHead(nn.Module):
             return decode(final + strength * (final - reference))
         return v_final + strength * (v_final - v_reference)
 
-    def _predict_action_loopcd(self, vl_embs, state, mask, num_loops, options):
+    def _predict_action_loopcd(self, vl_embs, state, mask, num_loops, options, num_visual_tokens=None):
         actions = torch.randn(
             vl_embs.shape[0], self.action_horizon, self.action_dim,
             device=vl_embs.device, dtype=vl_embs.dtype,
@@ -296,17 +384,19 @@ class LoopedFlowmatchingActionHead(nn.Module):
             timestep = int(step / self.num_inference_timesteps * self.num_timestep_buckets)
             timesteps = torch.full((actions.shape[0],), timestep, device=actions.device, dtype=torch.long)
             velocity = self._predict_velocity_loopcd(
-                vl_embs, actions, timesteps, state_features, mask, num_loops, options,
+                vl_embs, actions, timesteps, state_features, mask, num_loops, options, num_visual_tokens,
             )
             actions = actions + dt * velocity
         return actions
 
     @torch.no_grad()
-    def predict_action(self, vl_embs, state=None, encoder_attention_mask=None, num_loops=None, **loopcd_options):
+    def predict_action(
+        self, vl_embs, state=None, encoder_attention_mask=None, num_loops=None, num_visual_tokens=None, **loopcd_options,
+    ):
         loops = self.model.num_loops if num_loops is None else num_loops
         options = resolve_loopcd_options(loops, **loopcd_options)
         if options is not None:
-            return self._predict_action_loopcd(vl_embs, state, encoder_attention_mask, loops, options)
+            return self._predict_action_loopcd(vl_embs, state, encoder_attention_mask, loops, options, num_visual_tokens)
         actions = torch.randn(
             vl_embs.shape[0], self.action_horizon, self.action_dim,
             device=vl_embs.device, dtype=vl_embs.dtype,
@@ -318,6 +408,7 @@ class LoopedFlowmatchingActionHead(nn.Module):
             timesteps = torch.full((actions.shape[0],), timestep, device=actions.device, dtype=torch.long)
             velocity = self._predict_velocity(
                 vl_embs, actions, timesteps, state_features, encoder_attention_mask, num_loops=num_loops,
+                num_visual_tokens=num_visual_tokens,
             )
             actions = actions + dt * velocity
         return actions

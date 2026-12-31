@@ -1,0 +1,87 @@
+run_id: dinov2_agvq_current_R2_2-4-2_DiT-B_L4_60000_robotwin_v3_clean_50
+run_root_dir: ./playground/Checkpoints/CLIPLoopedAGVQ/RoboTwin
+seed: 42
+is_debug: false
+
+framework:
+  name: VisionCLIPLoopedGR00T
+  vision_model: dinov2
+  clip_model: openai/clip-vit-base-patch32
+  num_views: 3
+  use_condition_view_embedding: true
+  action_model:
+    action_model_type: DiT-B
+    loop_split: [2, 4, 2]
+    num_loops: 4
+    deep_supervision: true
+    attention_modulation: none
+    train_compute_dtype: bf16
+
+    # Self 1 routes the current action queries to Future tokens in Cross 2.
+    action_guided_query: true
+    agvq_start_loop: 2
+    agvq_query_mode: current  # current or centered
+    agvq_visual_only: true
+
+    hidden_size: 768
+    add_pos_embed: true
+    max_seq_len: 1024
+    action_dim: 14
+    state_dim: 14
+    future_action_window_size: 15
+    action_horizon: 16
+    past_action_window_size: 0
+    repeated_diffusion_steps: 8
+    noise_beta_alpha: 1.5
+    noise_beta_beta: 1.0
+    noise_s: 0.999
+    num_timestep_buckets: 1000
+    num_inference_timesteps: 10
+    num_target_vision_tokens: 32
+    diffusion_model_cfg:
+      cross_attention_dim: 768
+      dropout: 0.2
+      final_dropout: true
+      interleave_self_attention: true
+      interleave_order: cross_self
+      norm_type: ada_norm
+      num_layers: 8
+      positional_embeddings: null
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    data_root_dir: ${oc.env:ROBOTWIN_V3_ROOT,playground/Datasets/OpenMOSS-RoboTwin-v3}
+    data_mix: robotwin_v3_clean_50
+    image_preprocess: worker_fast
+    action_mode: abs
+    sequential_step_sampling: false
+    per_device_batch_size: 32
+    video_backend: pyav
+    delete_pause_frame: false
+    max_trajectories: 500
+    trajectory_subset_seed: 42
+
+trainer:
+  max_train_steps: 60000
+  num_warmup_steps: 3000
+  save_interval: 60000
+  save_full_config: true
+  eval_interval: 999999
+  learning_rate:
+    base: 1.0e-04
+    text_projector: 1.0e-04
+    action_model: 1.0e-04
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr: 5.0e-07
+  freeze_modules: text_encoder,vision_encoder
+  logging_frequency: 100
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 1.0e-08
+  is_resume: false
+  enable_gradient_checkpointing: false
